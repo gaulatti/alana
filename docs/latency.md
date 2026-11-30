@@ -23,6 +23,14 @@ buffering remain part of the measurement. The result is not a pure network or
 encoder latency measurement. FFplay uses its existing defaults, not tuned
 low-latency playback flags.
 
+The marker is 64 cells of 8 px (512 of the 640 source pixels). The reader
+searches up to 48 columns and a few rows for the sync word instead of a fixed
+column, because a kiosk Chromium on an Xvfb with no window manager opens at
++10,+10. Alana's own program Chromium is now pinned to 0,0 (alana#41), and so
+is the LiveKit receiver page. FFplay windows are placed with `-left`/`-top`:
+FFplay ignores `SDL_VIDEO_WINDOW_POS`. A failed case reports each receiver's
+valid, needed and invalid sample counts.
+
 ## Prerequisites and one command
 
 Use Docker in the existing default Colima profile on macOS. No extra VM or host
