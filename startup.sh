@@ -128,8 +128,10 @@ launch_browser() {
         extra_flags=(${CHROME_EXTRA_FLAGS})
         flags+=("${extra_flags[@]}")
     fi
+    # With no window manager Chromium opens at +10,+10 unless placed, which would
+    # shift the captured page and lose its right and bottom edges (alana#41).
     # Chromium diagnostics can repeat a renderer URL that contains credentials.
-    env "${chrome_env[@]}" "${browser_binary}" "${flags[@]}" --window-size="${WINDOW_SIZE/x/,}" --user-data-dir=/tmp/chrome-profile "${CHANNEL_BROWSER_URL}" >/dev/null 2>&1 &
+    env "${chrome_env[@]}" "${browser_binary}" "${flags[@]}" --window-position=0,0 --window-size="${WINDOW_SIZE/x/,}" --user-data-dir=/tmp/chrome-profile "${CHANNEL_BROWSER_URL}" >/dev/null 2>&1 &
     echo $! >"${BROWSER_PID_FILE}"
 }
 launch_browser
