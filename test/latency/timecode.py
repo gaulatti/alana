@@ -101,7 +101,11 @@ class Samples:
         rows = []
         for name in self.names:
             if len(self.values[name]) < minimum or self.invalid[name]:
-                raise RuntimeError('Insufficient or invalid rendered timecode samples')
+                # Counts only: no timestamps, URLs or credentials.
+                raise RuntimeError(
+                    'Insufficient or invalid rendered timecode samples, ' + ', '.join(
+                        f'{n} valid={len(self.values[n])} needed={minimum:g} invalid={self.invalid[n]}'
+                        for n in self.names))
             rows.append({'outputs': outputs, 'receiver': name, 'samples': len(self.values[name]),
                          **summarize(self.values[name]), 'sender_cpu_percent': cpu})
         return rows
