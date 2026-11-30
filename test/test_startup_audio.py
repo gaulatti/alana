@@ -91,7 +91,7 @@ RAW_AUDIO_PROCESS_TREE = frozenset(
         (
             "chromium", "--no-sandbox", "--disable-background-networking", "--disable-default-apps",
             "--disable-renderer-backgrounding", "--disable-sync", "--hide-scrollbars", "--incognito", "--kiosk",
-            "--no-first-run", "--test-type", "--autoplay-policy=no-user-gesture-required", "--window-size=1920,1080",
+            "--no-first-run", "--test-type", "--autoplay-policy=no-user-gesture-required", "--window-position=0,0", "--window-size=1920,1080",
             "--user-data-dir=/tmp/chrome-profile", "http://renderer.test/program",
         ),
         ("sleep", "5"),
