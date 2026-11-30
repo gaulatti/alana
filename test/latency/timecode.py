@@ -1,30 +1,58 @@
 """Timecode recovered from rendered pixels, not a transport-ready timestamp.
 
-The layout mirrors source.html: 64 cells of 10 px (16 sync bits, then 48 bits of
+The layout mirrors source.html: 64 cells of 8 px (16 sync bits, then 48 bits of
 UTC milliseconds) drawn white for 1 and black for 0 across the top of the frame.
-The observer reads a 24 px grayscale band and samples row 16 at each cell centre.
+The observer reads a 24 px grayscale band and samples each cell centre.
+
+The beacon spans 512 of the 640 source pixels. The rest is headroom for a frame
+shifted on its way to the receiver: with no window manager, a kiosk Chromium
+opens at +10,+10 on its Xvfb, so Alana's capture of the source page (and the
+LiveKit receiver page) arrives shifted right and down. A reader given ``shift``
+finds the sync word anywhere in that headroom instead of at a fixed column.
 """
 import math
 
 SYNC = 0xA55A
 BITS = 64
-CELL = 10
+CELL = 8
 BAND = 24
 ROW = 16
 SPAN = BITS * CELL
 STAMP_MASK = (1 << 48) - 1
 
 
-def beacon(frame, width, x=0):
-    """Decode 16 sync bits + 48 UTC-ms bits from a grayscale framebuffer band."""
-    if len(frame) != width * BAND or x < 0 or x + SPAN > width:
+ROWS = (ROW, 20, 12, 8, 4)
+SYNC_BITS = [(SYNC >> (15 - bit)) & 1 for bit in range(16)]
+
+
+def _sync_at(frame, base, x):
+    for bit, expected in enumerate(SYNC_BITS):
+        if (frame[base + x + bit * CELL + CELL // 2] >= 128) != expected:
+            return False
+    return True
+
+
+def beacon(frame, width, x=0, shift=0):
+    """Decode 16 sync bits + 48 UTC-ms bits from a grayscale framebuffer band.
+
+    With ``shift`` > 0 the beacon may start anywhere from ``x`` to ``x + shift``
+    and on any of ``ROWS``; the column decoded is the centre of the run of
+    columns where the sync word matches, so a blurred cell edge is not sampled.
+    """
+    if len(frame) != width * BAND or x < 0 or shift < 0 or x + SPAN > width:
         return None
-    word = 0
-    for bit in range(BITS):
-        word = (word << 1) | (frame[ROW * width + x + bit * CELL + CELL // 2] >= 128)
-    if word >> 48 != SYNC:
-        return None
-    return word & STAMP_MASK
+    last = min(x + shift, width - SPAN)
+    for row in (ROWS if shift else (ROW,)):
+        base = row * width
+        matches = [start for start in range(x, last + 1) if _sync_at(frame, base, start)]
+        if not matches:
+            continue
+        start = matches[len(matches) // 2]
+        word = 0
+        for bit in range(BITS):
+            word = (word << 1) | (frame[base + start + bit * CELL + CELL // 2] >= 128)
+        return word & STAMP_MASK
+    return None
 
 
 def render(stamp, width, x=0, frame=None):

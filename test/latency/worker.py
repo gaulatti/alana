@@ -20,6 +20,10 @@ ROOT = Path(__file__).parent
 WIDTH = 640
 HEIGHT = 360
 FPS = 30
+# A kiosk Chromium with no window manager opens at +10,+10, so the publisher's
+# capture of the source page arrives shifted. The beacon reader searches this
+# many columns past each receiver's left edge for the sync word.
+SHIFT = 48
 
 
 def token(key, secret, room):
@@ -58,7 +62,7 @@ def capture(process, width, names, samples):
                 frame.extend(part)
             received = time.time_ns() / 1_000_000
             for index, name in enumerate(names):
-                stamp = beacon(frame, width, index * WIDTH)
+                stamp = beacon(frame, width, index * WIDTH, SHIFT)
                 if stamp is not None:
                     samples.put((name, stamp, received))
     finally:
@@ -137,12 +141,15 @@ def run(outputs, seconds, warmup):
             url = f'rtmp://127.0.0.1:{19350 + index}/live/latency'
             urls.append(url)
             launch(['ffplay', '-hide_banner', '-loglevel', 'quiet', '-listen', '1',
-                    '-an', '-noborder', '-x', '640', '-y', '360', url],
-                   env={**os.environ, 'DISPLAY': ':99',
-                        'SDL_VIDEO_WINDOW_POS': f'{index % 3 * WIDTH},{index // 3 * HEIGHT}'})
+                    '-an', '-noborder', '-x', str(WIDTH), '-y', str(HEIGHT),
+                    # FFplay ignores SDL_VIDEO_WINDOW_POS and centres its window,
+                    # so the capture rows read empty screen. Place it explicitly.
+                    '-left', str(index % 3 * WIDTH), '-top', str(index // 3 * HEIGHT), url],
+                   env={**os.environ, 'DISPLAY': ':99'})
         launch(['chromium', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
                 '--no-first-run', '--disable-background-networking', '--disable-renderer-backgrounding',
                 '--autoplay-policy=no-user-gesture-required', '--kiosk', '--window-size=640,360',
+                '--window-position=0,0',
                 '--user-data-dir=/tmp/latency-receiver', 'http://127.0.0.1:18000/receiver'],
                env={**os.environ, 'DISPLAY': ':100'})
         source = launch(['/usr/local/bin/startup.sh'], env={

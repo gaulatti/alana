@@ -14,12 +14,34 @@ class PixelTimecodeTests(unittest.TestCase):
         word = (0xA55A << 48) | stamp
         pixels = bytearray(1280 * 24)
         for bit in range(64):
-            pixels[16 * 1280 + 640 + bit * 10 + 5] = 255 if word & (1 << (63 - bit)) else 0
+            pixels[16 * 1280 + 640 + bit * 8 + 4] = 255 if word & (1 << (63 - bit)) else 0
         self.assertEqual(beacon(pixels, 1280, 640), stamp)
         self.assertIsNone(beacon(pixels, 1280))
         self.assertIsNone(beacon(pixels[:-1], 1280, 640))
         self.assertIsNone(beacon(pixels, 1280, -1))
-        self.assertIsNone(beacon(pixels, 1280, 650))
+        self.assertIsNone(beacon(pixels, 1280, 641))
+        self.assertIsNone(beacon(pixels, 1280, 640, -1))
+
+    def test_finds_a_beacon_shifted_by_the_kiosk_window_offset(self):
+        # Alana's kiosk Chromium opens at +10,+10 with no window manager: the
+        # received frame is shifted right and down, past the fixed column and row.
+        width = 3 * 640
+        band = bytearray(width * 24)
+        for index, (dx, dy) in enumerate(((0, 0), (10, 0), (20, 0))):
+            source = render(1_800_000_000_000 + index, SPAN)
+            for row in range(dy, 24):
+                start = row * width + index * 640 + dx
+                band[start:start + SPAN] = source[(row - dy) * SPAN:(row - dy + 1) * SPAN]
+        self.assertEqual([beacon(band, width, index * 640, 48) for index in range(3)],
+                         [1_800_000_000_000, 1_800_000_000_001, 1_800_000_000_002])
+        self.assertIsNone(beacon(band, width, 640))             # a fixed column misses the shift
+        self.assertIsNone(beacon(band, width, 640, 5))          # outside the searched headroom
+        lowered = bytearray(width * 24)
+        source = render(7, SPAN)
+        for row in range(18, 24):
+            lowered[row * width:row * width + SPAN] = source[(row - 18) * SPAN:(row - 17) * SPAN]
+        self.assertIsNone(beacon(lowered, width))               # row 16 is not where the cells start
+        self.assertEqual(beacon(lowered, width, 0, 48), 7)
 
     def test_rendered_band_round_trips_through_the_reader(self):
         band = bytearray(3 * SPAN * 24)
