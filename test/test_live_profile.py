@@ -239,7 +239,8 @@ class StartupArgumentAgreementTests(unittest.TestCase):
                 lines = []
             for line in lines:
                 command = tuple(line.split(startup.SEPARATOR))
-                if command[0] == "ffmpeg" and "flv" in command:
+                # The capture encoder: per output (-f flv) or alana#42's program encoder (-f tee).
+                if command[0] == "ffmpeg" and "x11grab" in command and ("flv" in command or "tee" in command):
                     return command
             time.sleep(0.1)
         self.fail("startup.sh never started the RTMP encoder")
@@ -247,6 +248,7 @@ class StartupArgumentAgreementTests(unittest.TestCase):
     def test_profile_equals_the_started_rtmp_encoder_across_supported_modes(self):
         for settings in (
             {},
+            {"RTMP_FANOUT": "0"},
             {"ALANA_PROCESSED_AUDIO": "off"},
             {
                 "RESOLUTION": "1280x720",

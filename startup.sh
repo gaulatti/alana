@@ -18,6 +18,13 @@ VIDEO_ENCODER="${VIDEO_ENCODER:-libx264}"
 VAAPI_DEVICE="${VAAPI_DEVICE:-}"
 VAAPI_DRIVER="${VAAPI_DRIVER:-}"
 RTMP_OUTPUTS="${RTMP_OUTPUTS:-}"
+# RTMP_FANOUT=1 (default): one program encoder feeds every RTMP output through
+# loopback MPEG-TS, and each output is a stream copy (alana#42). 0 restores one
+# full encoder per output.
+RTMP_FANOUT="${RTMP_FANOUT:-1}"
+RTMP_FANOUT_BASE_PORT="${RTMP_FANOUT_BASE_PORT:-23000}"
+PROGRAM_ENCODER_PID_FILE=/tmp/program-encoder.pid
+PROGRAM_ENCODER_PROGRESS=/tmp/program-encoder-progress.txt
 # TAPE_MODE=1 runs the program output privately: no RTMP or LiveKit publishers.
 TAPE_MODE="${TAPE_MODE:-0}"
 YOUTUBE_RTMP_URL="rtmp://a.rtmp.youtube.com/live2"
@@ -75,6 +82,7 @@ cleanup() {
     for pid in "${background_pids[@]:-}"; do kill "${pid}" 2>/dev/null || true; done
     stop_pid_file "${BROWSER_PID_FILE}"
     stop_pid_file "${LIVEKIT_PID_FILE}"
+    stop_pid_file "${PROGRAM_ENCODER_PID_FILE}"
     stop_livekit_children
     for path in /tmp/rtmp-*.pid; do [ -e "${path}" ] && stop_pid_file "${path}"; done
     kill "${XVFB_PID:-}" 2>/dev/null || true
@@ -178,12 +186,84 @@ video_args() {
     esac
 }
 
+fanout_port() { echo $((RTMP_FANOUT_BASE_PORT + $1)); }
+
+# One capture, one audio chain and one H.264 + AAC encode for every RTMP output,
+# written as MPEG-TS to one loopback UDP port per output. Unconnected UDP sends
+# never block or fail when an output's reader is gone, so one dead output
+# cannot stall the encoder or the others.
+program_encoder_supervisor() (
+    local count=$1 selected_encoder=$2 backoff="${RESTART_BACKOFF}"
+    local encoder_child encoder_watcher started code duration index slaves loudness_paths
+    trap 'kill "${encoder_child:-}" "${encoder_watcher:-}" 2>/dev/null || true; unlink "${PROGRAM_ENCODER_PID_FILE}" 2>/dev/null || true' EXIT INT TERM
+    while true; do
+        if ! video_args "${selected_encoder}"; then
+            if [ "${ALLOW_SOFTWARE_FALLBACK}" = 1 ] && [ "${selected_encoder}" != libx264 ]; then
+                echo "[program-encoder] explicit software fallback" >&2; metric_event fallback rtmp; selected_encoder=libx264; continue
+            fi
+            metric_event restart rtmp encoder_unavailable "${MAX_BACKOFF}"
+            echo "[program-encoder] encoder unavailable" >&2; sleep "${MAX_BACKOFF}"; continue
+        fi
+        unlink "${PROGRAM_ENCODER_PROGRESS}" 2>/dev/null || true
+        started=$(date +%s)
+        audio_input_args
+        slaves=""; loudness_paths=()
+        for index in $(seq 1 "${count}"); do
+            slaves+="${slaves:+|}[f=mpegts:onfail=ignore]udp://127.0.0.1:$(fanout_port "${index}")?pkt_size=1316"
+            loudness_paths+=("${LOUDNESS_DIR}/rtmp-${index}.json")
+        done
+        # Same shared-wallclock timestamps as the per-output encoder below.
+        encoder_command=(ffmpeg -hide_banner -loglevel quiet -copyts -thread_queue_size 1024
+            -f x11grab -draw_mouse "${DRAW_MOUSE}" -video_size "${RESOLUTION}" -framerate "${FPS}" -i "${DISPLAY_NUM}"
+            -thread_queue_size 1024 -f pulse -i stream_out.monitor -map 0:v:0 "${AUDIO_IN[@]}" "${VIDEO_ARGS[@]}"
+            -c:a aac -b:a "${AUDIO_BITRATE}" -ar "${AUDIO_RATE}" -ac 2 -avoid_negative_ts make_zero -f tee -progress "${PROGRAM_ENCODER_PROGRESS}" "${slaves}")
+        if [ "${ALANA_PROCESSED_AUDIO}" = off ]; then
+            env PULSE_SERVER="$(get_pulse_socket)" LIBVA_DRIVER_NAME="${VAAPI_DRIVER}" "${encoder_command[@]}" >/dev/null 2>&1 &
+        else
+            # Metered once here; every rtmp-N output reports the same programme loudness.
+            env PULSE_SERVER="$(get_pulse_socket)" LIBVA_DRIVER_NAME="${VAAPI_DRIVER}" "${encoder_command[@]}" >/dev/null 2> >(python3 /usr/local/bin/alana_metrics.py loudness-monitor "${loudness_paths[@]}" >/dev/null 2>&1) &
+        fi
+        encoder_child=$!; echo "${encoder_child}" >"${PROGRAM_ENCODER_PID_FILE}"
+        stall_watchdog "${encoder_child}" "${PROGRAM_ENCODER_PROGRESS}" "rtmp-encoder" & encoder_watcher=$!
+        wait "${encoder_child}" 2>/dev/null; code=$?; kill "${encoder_watcher}" 2>/dev/null || true; unlink "${PROGRAM_ENCODER_PID_FILE}" 2>/dev/null || true
+        duration=$(( $(date +%s) - started ))
+        metric_event restart rtmp exit "${backoff}"
+        echo "[program-encoder] exited code=${code} duration=${duration}s retry=${backoff}s" >&2
+        if [ "${ALLOW_SOFTWARE_FALLBACK}" = 1 ] && [ "${selected_encoder}" != libx264 ] && [ "${duration}" -lt "${HEALTHY_RESET_SECONDS}" ]; then
+            echo "[program-encoder] explicit software fallback after encoder failure" >&2
+            metric_event fallback rtmp
+            selected_encoder=libx264
+        fi
+        [ "${duration}" -ge "${HEALTHY_RESET_SECONDS}" ] && backoff="${RESTART_BACKOFF}"
+        sleep "${backoff}"; backoff=$((backoff * 2)); [ "${backoff}" -gt "${MAX_BACKOFF}" ] && backoff="${MAX_BACKOFF}"
+    done
+)
+
 rtmp_supervisor() (
     local index=$1 output=$2 selected_encoder=$3 backoff="${RESTART_BACKOFF}"
     local pid_file progress rtmp_child rtmp_watcher started code duration
     pid_file="/tmp/rtmp-${index}.pid"; progress="/tmp/rtmp-progress-${index}.txt"
     trap 'kill "${rtmp_child:-}" "${rtmp_watcher:-}" 2>/dev/null || true; unlink "${pid_file}" 2>/dev/null || true' EXIT INT TERM
     while true; do
+        if [ "${RTMP_FANOUT}" != 0 ]; then
+            unlink "${progress}" 2>/dev/null || true
+            started=$(date +%s)
+            # A restarted copy rejoins at the next keyframe. The UDP read timeout
+            # (microseconds) ends the copy when the encoder stops sending.
+            rtmp_command=(ffmpeg -hide_banner -loglevel quiet
+                -i "udp://127.0.0.1:$(fanout_port "${index}")?fifo_size=1000000&overrun_nonfatal=1&buffer_size=8388608&timeout=10000000"
+                -map 0:v:0 -map 0:a:0 -c copy -bsf:a aac_adtstoasc -f flv -progress "${progress}" "${output}")
+            "${rtmp_command[@]}" >/dev/null 2>&1 &
+            rtmp_child=$!; echo "${rtmp_child}" >"${pid_file}"
+            stall_watchdog "${rtmp_child}" "${progress}" "rtmp-${index}" & rtmp_watcher=$!
+            wait "${rtmp_child}" 2>/dev/null; code=$?; kill "${rtmp_watcher}" 2>/dev/null || true; unlink "${pid_file}" 2>/dev/null || true
+            duration=$(( $(date +%s) - started ))
+            metric_event restart rtmp exit "${backoff}"
+            echo "[rtmp-${index}] copy exited code=${code} duration=${duration}s retry=${backoff}s" >&2
+            [ "${duration}" -ge "${HEALTHY_RESET_SECONDS}" ] && backoff="${RESTART_BACKOFF}"
+            sleep "${backoff}"; backoff=$((backoff * 2)); [ "${backoff}" -gt "${MAX_BACKOFF}" ] && backoff="${MAX_BACKOFF}"
+            continue
+        fi
         if ! video_args "${selected_encoder}"; then
             if [ "${ALLOW_SOFTWARE_FALLBACK}" = 1 ] && [ "${selected_encoder}" != libx264 ]; then
                 echo "[rtmp-${index}] explicit software fallback" >&2; metric_event fallback rtmp; selected_encoder=libx264; continue
@@ -276,6 +356,9 @@ if [ "${TAPE_MODE}" = 1 ]; then
     LIVEKIT_ENABLED=0
 else
     mapfile -t outputs < <(get_rtmp_outputs)
+fi
+if [ "${RTMP_FANOUT}" != 0 ] && [ "${#outputs[@]}" -gt 0 ]; then
+    program_encoder_supervisor "${#outputs[@]}" "${rtmp_encoder}" & background_pids+=($!)
 fi
 for index in "${!outputs[@]}"; do rtmp_supervisor "$((index + 1))" "${outputs[index]}" "${rtmp_encoder}" & background_pids+=($!); done
 [ "${LIVEKIT_ENABLED}" != 1 ] || { livekit_supervisor & background_pids+=($!); }

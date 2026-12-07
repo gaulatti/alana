@@ -277,6 +277,17 @@ class LoudnessMetricsTests(unittest.TestCase):
             runpy.run_path(alana_metrics.__file__, run_name="__main__")
         self.assertEqual(self.read("rtmp-1")["values"]["integrated"], -16.1)
 
+    def test_loudness_monitor_command_records_one_meter_under_every_path(self):
+        # alana#42: the shared program encoder is metered once for every rtmp-N output.
+        stdin = io.TextIOWrapper(io.BytesIO(("\n".join(FRAMES) + "\n").encode("latin-1")))
+        paths = [str(self.loudness_dir / f"rtmp-{index}.json") for index in (1, 2, 3)]
+        with mock.patch.object(sys, "stdin", stdin):
+            alana_metrics.main(["loudness-monitor", *paths])
+        readings = [self.read(f"rtmp-{index}") for index in (1, 2, 3)]
+        self.assertEqual(readings[0]["values"]["integrated"], -16.1)
+        self.assertEqual(readings[0], readings[1])
+        self.assertEqual(readings[0], readings[2])
+
     def test_loudness_monitor_command_rejects_other_arguments(self):
         for argv in ([], ["loudness-monitor"], ["other", "path"]):
             with self.assertRaises(SystemExit):

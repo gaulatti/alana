@@ -50,6 +50,15 @@ case "${ALLOW_SOFTWARE_FALLBACK:-0}" in
     *) fail "ALLOW_SOFTWARE_FALLBACK must be 0 or 1" ;;
 esac
 
+case "${RTMP_FANOUT:-1}" in
+    0|1) ;;
+    *) fail "RTMP_FANOUT must be 0 or 1" ;;
+esac
+# Output N reads loopback port RTMP_FANOUT_BASE_PORT+N.
+if ! [[ "${RTMP_FANOUT_BASE_PORT:-23000}" =~ ^[0-9]+$ ]] || [ "${RTMP_FANOUT_BASE_PORT:-23000}" -lt 1024 ] || [ "${RTMP_FANOUT_BASE_PORT:-23000}" -gt 65000 ]; then
+    fail "RTMP_FANOUT_BASE_PORT must be an integer from 1024 to 65000"
+fi
+
 # audio_chain.py owns the processed-audio settings and their bounds.
 chain_error=$(python3 "$(dirname "${BASH_SOURCE[0]}")/audio_chain.py" filter 1:a:0 aout 2>&1 >/dev/null) \
     || fail "${chain_error:-processed audio settings are invalid}"

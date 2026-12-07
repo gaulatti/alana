@@ -55,6 +55,13 @@ if env "${valid_env[@]}" PROGRAM_ID= bash validate-config.sh >/dev/null 2>&1; th
     exit 1
 fi
 
+for invalid in RTMP_FANOUT=yes RTMP_FANOUT_BASE_PORT=80 RTMP_FANOUT_BASE_PORT=abc; do
+    if env "${valid_env[@]}" "${invalid}" bash validate-config.sh >/dev/null 2>&1; then
+        echo "${invalid} unexpectedly passed" >&2
+        exit 1
+    fi
+done
+
 if env "${valid_env[@]}" LIVEKIT_ENABLED=1 bash validate-config.sh >/dev/null 2>&1; then
     echo "incomplete enabled LiveKit unexpectedly passed" >&2
     exit 1
@@ -77,6 +84,7 @@ if rg -n 'STREAM_MODE|ICECAST_|icecast' startup.sh validate-config.sh healthchec
 fi
 
 rg -q 'rtmp_supervisor.*&.*background_pids' startup.sh
+rg -q 'program_encoder_supervisor.*&.*background_pids' startup.sh
 rg -q 'livekit_supervisor.*&.*background_pids' startup.sh
 rg -q 'LIVEKIT_ENABLED.*!= 1' startup.sh
 rg -Fqx 'set +e' startup.sh

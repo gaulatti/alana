@@ -125,6 +125,8 @@ class StartupAudioTests(unittest.TestCase):
             "PROGRAM_ID": "test-program",
             "CHANNEL_BROWSER_URL": "http://renderer.test/program",
             "RTMP_OUTPUTS": " ".join(OUTPUTS),
+            # These tests pin the per-output encoders; FanoutTests pins alana#42's tree.
+            "RTMP_FANOUT": "0",
             "LIVEKIT_ENABLED": "1",
             "LIVEKIT_URL": "ws://livekit.test",
             "LIVEKIT_API_KEY": "test-key",
@@ -176,6 +178,17 @@ class StartupAudioTests(unittest.TestCase):
             time.sleep(0.1)
         self.fail(f"startup.sh did not reach the expected state; ran {sorted(set(self.commands()))}")
 
+    def rtmp_pid(self, index: int) -> int:
+        # The supervisor writes the pid file just after the child starts logging.
+        path = Path(f"/tmp/rtmp-{index}.pid")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                return int(path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                time.sleep(0.05)
+        self.fail(f"{path} never appeared")
+
     def test_kill_switch_restores_the_raw_audio_process_tree_exactly(self):
         self.start(ALANA_PROCESSED_AUDIO="off")
         self.wait_for(lambda seen: RAW_AUDIO_PROCESS_TREE <= set(seen))
@@ -207,11 +220,64 @@ class StartupAudioTests(unittest.TestCase):
         first, second, livekit = processed(rtmp_command(OUTPUTS[0], 1, "48000")), processed(rtmp_command(OUTPUTS[1], 2, "48000")), processed(LIVEKIT_COMMAND)
         self.wait_for(lambda seen: first in seen and second in seen and livekit in seen)
         livekit_starts = self.commands().count(livekit)
-        pid = int(Path("/tmp/rtmp-1.pid").read_text(encoding="utf-8"))
+        pid = self.rtmp_pid(1)
         os.kill(pid, signal.SIGKILL)
         commands = self.wait_for(lambda seen: seen.count(first) == 2)
         self.assertEqual(commands.count(second), 1)
         self.assertEqual(commands.count(livekit), livekit_starts)
+
+
+
+def fanout_encoder(count: int, rate: str) -> tuple[str, ...]:
+    """alana#42: one capture and encode, tee'd to one loopback MPEG-TS port per output."""
+    command = rtmp_command("unused", 0, rate)
+    slaves = "|".join(f"[f=mpegts:onfail=ignore]udp://127.0.0.1:{23000 + index}?pkt_size=1316" for index in range(1, count + 1))
+    return command[: command.index("flv") - 1] + ("-f", "tee", "-progress", "/tmp/program-encoder-progress.txt", slaves)
+
+
+def fanout_copy(output: str, index: int) -> tuple[str, ...]:
+    return (
+        "ffmpeg", "-hide_banner", "-loglevel", "quiet",
+        "-i", f"udp://127.0.0.1:{23000 + index}?fifo_size=1000000&overrun_nonfatal=1&buffer_size=8388608&timeout=10000000",
+        "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-bsf:a", "aac_adtstoasc", "-f", "flv",
+        "-progress", f"/tmp/rtmp-progress-{index}.txt", output,
+    )
+
+
+class FanoutTests(StartupAudioTests):
+    """RTMP_FANOUT unset (on): one program encoder, one stream copy per output."""
+
+    def setUp(self):
+        super().setUp()
+        del self.environment["RTMP_FANOUT"]
+
+    # The inherited per-output tests are pinned to RTMP_FANOUT=0.
+    test_kill_switch_restores_the_raw_audio_process_tree_exactly = None
+    test_unset_switch_runs_the_shared_48_khz_chain_inside_every_encoder = None
+    test_empty_switch_is_also_on = None
+    test_configured_target_and_ceiling_reach_every_encoder = None
+
+    def test_one_encoder_feeds_a_stream_copy_per_output(self):
+        self.start()
+        encoder = processed(fanout_encoder(2, "48000"))
+        copies = {fanout_copy(OUTPUTS[0], 1), fanout_copy(OUTPUTS[1], 2)}
+        seen = set(self.wait_for(lambda seen: {encoder, *copies, processed(LIVEKIT_COMMAND)} <= set(seen)))
+        # No per-output encoder runs: the only x11grab captures are the program encoder and LiveKit.
+        self.assertEqual({command for command in seen if "x11grab" in command}, {encoder, processed(LIVEKIT_COMMAND)})
+
+    def test_raw_audio_fanout_maps_pulse_directly(self):
+        self.start(ALANA_PROCESSED_AUDIO="off")
+        self.wait_for(lambda seen: fanout_encoder(2, "44100") in seen and fanout_copy(OUTPUTS[1], 2) in seen)
+
+    def test_killing_one_output_restarts_only_that_output(self):
+        self.start()
+        encoder, first, second = processed(fanout_encoder(2, "48000")), fanout_copy(OUTPUTS[0], 1), fanout_copy(OUTPUTS[1], 2)
+        self.wait_for(lambda seen: encoder in seen and first in seen and second in seen)
+        pid = self.rtmp_pid(1)
+        os.kill(pid, signal.SIGKILL)
+        commands = self.wait_for(lambda seen: seen.count(first) == 2)
+        self.assertEqual(commands.count(second), 1)
+        self.assertEqual(commands.count(encoder), 1)
 
 
 if __name__ == "__main__":

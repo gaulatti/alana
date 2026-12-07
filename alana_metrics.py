@@ -149,7 +149,7 @@ def record_loudness(path: Path, values: dict[str, float], updated: float) -> Non
 
 def monitor_loudness(
     lines: Iterable[str],
-    path: Path,
+    path: Path | tuple[Path, ...],
     interval: float = LOUDNESS_WRITE_INTERVAL_SECONDS,
     clock=time.monotonic,
     wallclock=time.time,
@@ -157,8 +157,10 @@ def monitor_loudness(
     """Persist ebur128 frame metadata at most once per interval; return the write count.
 
     Loudness values are the latest finite reading; true peak is the highest
-    since the output started, in dBTP.
+    since the output started, in dBTP. A tuple of paths records the same
+    reading under each one (one shared encoder metered for several outputs).
     """
+    paths = path if isinstance(path, tuple) else (path,)
     values: dict[str, float] = {}
     peak: float | None = None
     written_at: float | None = None
@@ -179,10 +181,14 @@ def monitor_loudness(
         unwritten = True
         now = clock()
         if written_at is None or now - written_at >= interval:
-            record_loudness(path, dict(values), wallclock())
+            updated = wallclock()
+            for target in paths:
+                record_loudness(target, dict(values), updated)
             written_at, unwritten, writes = now, False, writes + 1
     if unwritten:
-        record_loudness(path, dict(values), wallclock())
+        updated = wallclock()
+        for target in paths:
+            record_loudness(target, dict(values), updated)
         writes += 1
     return writes
 
@@ -554,9 +560,10 @@ class Metrics:
 
 
 def main(argv: list[str]) -> None:
-    if len(argv) != 2 or argv[0] != "loudness-monitor":
-        raise SystemExit("usage: alana_metrics.py loudness-monitor PATH")
-    monitor_loudness(io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"), Path(argv[1]))
+    if len(argv) < 2 or argv[0] != "loudness-monitor":
+        raise SystemExit("usage: alana_metrics.py loudness-monitor PATH [PATH ...]")
+    paths = tuple(Path(value) for value in argv[1:])
+    monitor_loudness(io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"), paths if len(paths) > 1 else paths[0])
 
 
 if __name__ == "__main__":

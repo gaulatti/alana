@@ -25,6 +25,10 @@ rtmp_pid_files=(/tmp/rtmp-*.pid)
 for path in "${rtmp_pid_files[@]}"; do
     alive_from_file "${path}"
 done
+# With the fan-out (alana#42) every RTMP output copies one program encoder.
+if [ "${RTMP_FANOUT:-1}" != 0 ]; then
+    alive_from_file /tmp/program-encoder.pid
+fi
 
 if [ "${LIVEKIT_ENABLED:-0}" = "1" ]; then
     alive_from_file /tmp/livekit.pid

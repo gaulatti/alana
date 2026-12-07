@@ -107,6 +107,8 @@ class LiveKitStallRecoveryTests(unittest.TestCase):
             "PROGRAM_ID": "test-program",
             "CHANNEL_BROWSER_URL": "http://renderer.test/program",
             "RTMP_OUTPUTS": "rtmp://relay.test/live/a",
+            # One full RTMP encoder, so the RTMP leg is a single stand-in process.
+            "RTMP_FANOUT": "0",
             "LIVEKIT_ENABLED": "1",
             "LIVEKIT_URL": "ws://livekit.test",
             "LIVEKIT_API_KEY": "test-key",

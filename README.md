@@ -503,6 +503,18 @@ Video and recovery:
 | `MAX_BACKOFF` | `60` seconds |
 | `HEALTHY_RESET_SECONDS` | `60` seconds |
 | `ALLOW_SOFTWARE_FALLBACK` | `0` |
+| `RTMP_FANOUT` | `1` |
+| `RTMP_FANOUT_BASE_PORT` | `23000` (output N reads loopback UDP port base+N) |
+
+With `RTMP_FANOUT=1` (alana#42), one program encoder captures, processes audio
+and encodes once, and writes MPEG-TS to one loopback UDP port per RTMP output.
+Each output is then a stream copy (`-c copy -f flv`) with its own supervisor,
+backoff, progress file and stall watchdog, so killing one output restarts only
+that output; a restarted copy rejoins at the next keyframe (GOP 60 = 2 s). The
+encoder is supervised the same way; when it restarts, every copy stops after
+10 s without data and restarts. Loudness is metered once on the encoder and
+recorded under every `rtmp-N` label. `RTMP_FANOUT=0` restores one full encoder
+per output.
 
 The Intel and NVIDIA Compose profiles select `h264_vaapi` and `h264_nvenc`.
 Hardware encoder failure does not silently fall back. Set
@@ -550,8 +562,10 @@ as running. Useful files:
 | Path | Meaning |
 | --- | --- |
 | `/tmp/channel-browser.pid` | current browser process |
-| `/tmp/rtmp-N.pid` | current encoder for RTMP output N |
+| `/tmp/rtmp-N.pid` | current RTMP output N process (a stream copy with `RTMP_FANOUT=1`, a full encoder with `0`) |
 | `/tmp/rtmp-progress-N.txt` | ffmpeg progress for output N |
+| `/tmp/program-encoder.pid` | shared RTMP program encoder (`RTMP_FANOUT=1`) |
+| `/tmp/program-encoder-progress.txt` | shared RTMP program encoder progress |
 | `/tmp/livekit.pid` | optional LiveKit pipeline |
 | `/tmp/livekit-progress.txt` | LiveKit encoder progress |
 | `/tmp/livekit-children.pids` | LiveKit encoder and publisher of the current attempt |
