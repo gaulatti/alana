@@ -17,6 +17,10 @@ on:
     types: [created]
   workflow_dispatch:
     inputs:
+      base_sha:
+        description: Commit the candidate sits on, sent by Leonardo's candidate CI; the coverage base of a manual run
+        type: string
+        required: false
       pull_request:
         description: PR number to reassess without executing contributor code; empty runs verification
         type: string
@@ -89,9 +93,9 @@ jobs:
           python3 -m coverage json --omit='test/*' -o coverage/coverage.json
       - name: Measure base revision coverage for changed-line mode
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base_sha }}
         run: |
-          # A manual verification run has no base revision. The coverage step then receives no base ref or baseline,
+          # A manual verification run without the base_sha input has no base revision. The coverage step then receives no base ref or baseline,
           # so it runs the stricter exact gate; there is nothing to measure here.
           if test -z "$BASE_SHA"; then
             echo 'No base revision (manual run): skipping the base coverage baseline; the exact coverage gate applies.'
@@ -172,7 +176,7 @@ jobs:
       - name: Select accepted coverage configuration
         if: *verify-code
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base_sha }}
         run: |
           # The coverage mode comes only from the accepted base configuration, never from the contributor's file.
           if test -n "$BASE_SHA" && git cat-file -e "$BASE_SHA:.github/clouseau.json" 2>/dev/null; then
@@ -195,9 +199,9 @@ jobs:
           coverage-format: coveragepy
           coverage-report: coverage/coverage.json
           source-directory: .
-          # Empty on a manual run: with no base ref the engine runs the stricter exact gate (same as the other managed repositories).
-          coverage-base-ref: ${{ github.event.pull_request.base.sha || github.event.before }}
-          coverage-baseline: ${{ (github.event.pull_request.base.sha || github.event.before) && 'coverage/baseline.json' || '' }}
+          # Empty on a manual run without base_sha: with no base ref the engine runs the stricter exact gate (same as the other managed repositories).
+          coverage-base-ref: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base_sha }}
+          coverage-baseline: ${{ (github.event.pull_request.base.sha || github.event.before || inputs.base_sha) && 'coverage/baseline.json' || '' }}
       - name: Require workflow tests execution
         if: *verify-code
         env:
