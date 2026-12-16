@@ -89,17 +89,71 @@ class AudioChainSettingsTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 0)
 
 
+# FFmpeg 7.1's fftools abort ("Assertion best_input >= 0 failed", ffmpeg_filter.c)
+# when a graph that resamples its input ends a branch in a sink filter, as the
+# chain's meter does with anullsink. ffmpeg 5.1, which production ships (Debian
+# bookworm), runs the graph as it is, and so does this helper first. Only on that
+# abort does it run the graph again with the meter branch ending in a mapped null
+# output instead: its samples are discarded either way, and every measured path
+# is the chain's own.
+SINK_ABORT = "Assertion best_input >= 0 failed"
+METER_SINK = ",anullsink"
+
+
+def run_graph(inputs: list[str], graph: str, outputs: list[str], run=subprocess.run) -> subprocess.CompletedProcess:
+    """Run ``ffmpeg inputs -filter_complex graph outputs``; raise CalledProcessError on failure."""
+    command = [FFMPEG, *inputs, "-filter_complex", graph, *outputs]
+    result = run(command, capture_output=True, text=True, errors="replace", check=False)
+    if result.returncode != 0 and SINK_ABORT in result.stderr and graph.count(METER_SINK) == 1:
+        command = [FFMPEG, *inputs, "-filter_complex", graph.replace(METER_SINK, "[metered]"), *outputs,
+                   "-map", "[metered]", "-f", "null", "-"]
+        result = run(command, capture_output=True, text=True, errors="replace", check=False)
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, command, result.stdout, result.stderr)
+    return result
+
+
 def measure(path: Path, graph: str | None = None) -> tuple[float, float]:
     """Return (integrated LUFS, true peak dBTP) of ``path`` after the chain graph, if any."""
     complex_graph = f"{graph};[chain]ebur128=peak=true[out]" if graph else "[0:a]ebur128=peak=true[out]"
-    result = subprocess.run(
-        [FFMPEG, "-hide_banner", "-nostats", "-i", str(path), "-filter_complex", complex_graph, "-map", "[out]", "-f", "null", "-"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    result = run_graph(["-hide_banner", "-nostats", "-i", str(path)], complex_graph, ["-map", "[out]", "-f", "null", "-"])
     final = list(SUMMARY.finditer(result.stderr))[-1]
     return float(final.group("integrated")), float(final.group("peak"))
+
+
+class RunGraphTests(unittest.TestCase):
+    """The graph runner, with ffmpeg mocked: as given, and around FFmpeg 7.1's sink abort."""
+
+    @staticmethod
+    def completed(returncode: int, stderr: str = "") -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess([], returncode, "", stderr)
+
+    def test_a_graph_that_runs_is_run_once_as_given(self):
+        run = unittest.mock.Mock(return_value=self.completed(0))
+        graph = "[0:a]asplit=2[out][meter];[meter]anullsink"
+        self.assertEqual(run_graph(["-i", "in.wav"], graph, ["-map", "[out]", "out.wav"], run=run).returncode, 0)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], [FFMPEG, "-i", "in.wav", "-filter_complex", graph, "-map", "[out]", "out.wav"])
+
+    def test_the_sink_abort_reruns_the_graph_with_the_meter_mapped_to_a_null_output(self):
+        run = unittest.mock.Mock(side_effect=[self.completed(-6, f"{SINK_ABORT} at fftools/ffmpeg_filter.c:2118"), self.completed(0)])
+        graph = audio_chain.filter_graph("0:a", "out", -16.0, -1.0)
+        run_graph(["-i", "in.wav"], graph, ["-map", "[out]", "out.wav"], run=run)
+        rerun = run.call_args_list[1].args[0]
+        self.assertEqual(rerun[:4], [FFMPEG, "-i", "in.wav", "-filter_complex"])
+        self.assertEqual(rerun[4], graph.replace(",anullsink", "[metered]"))
+        self.assertTrue(rerun[4].endswith("ametadata=mode=print:file=/dev/stderr[metered]"))
+        self.assertEqual(rerun[5:], ["-map", "[out]", "out.wav", "-map", "[metered]", "-f", "null", "-"])
+
+    def test_any_other_failure_is_raised(self):
+        for outcomes, graph in (
+            ([self.completed(1, "Invalid argument")], "[0:a]anullsink"),
+            ([self.completed(-6, SINK_ABORT)], "[0:a]anull[out]"),
+            ([self.completed(-6, SINK_ABORT), self.completed(-6, SINK_ABORT)], "[0:a]asplit=2[out][m];[m]anullsink"),
+        ):
+            with self.subTest(graph=graph, attempts=len(outcomes)), self.assertRaises(subprocess.CalledProcessError) as raised:
+                run_graph(["-i", "in.wav"], graph, ["-map", "[out]", "out.wav"], run=unittest.mock.Mock(side_effect=outcomes))
+            self.assertEqual(raised.exception.returncode, outcomes[-1].returncode)
 
 
 @unittest.skipUnless(FFMPEG, "ffmpeg is required to measure the audio chain")
@@ -146,11 +200,10 @@ class AudioChainMeasurementTests(unittest.TestCase):
         burst = "if(between(t\\,1\\,1.5)\\,0.1*sin(2*PI*1000*t)\\,0)"
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "burst.wav"
-            subprocess.run(
-                [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"aevalsrc={burst}|{burst}:s=44100:d=3",
-                 "-filter_complex", audio_chain.filter_graph("0:a", "out", -16.0, -1.0), "-map", "[out]", "-c:a", "pcm_s16le", str(output)],
-                check=True,
-                capture_output=True,
+            run_graph(
+                ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"aevalsrc={burst}|{burst}:s=44100:d=3"],
+                audio_chain.filter_graph("0:a", "out", -16.0, -1.0),
+                ["-map", "[out]", "-c:a", "pcm_s16le", str(output)],
             )
             with wave.open(str(output)) as handle:
                 self.assertEqual((handle.getframerate(), handle.getnchannels()), (48000, 2))
@@ -168,13 +221,11 @@ class AudioChainMeasurementTests(unittest.TestCase):
         for start in (2.5, 1795431700.0):
             with self.subTest(start=start), tempfile.TemporaryDirectory() as directory:
                 output = Path(directory) / "timeline.mkv"
-                subprocess.run(
-                    [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-copyts", "-f", "lavfi",
-                     "-i", f"aevalsrc={burst}|{burst}:s=44100:d=3,asetpts=PTS+{start}/TB",
-                     "-filter_complex", audio_chain.filter_graph("0:a", "out", -16.0, -1.0), "-map", "[out]",
-                     "-c:a", "pcm_s16le", "-f", "matroska", str(output)],
-                    check=True,
-                    capture_output=True,
+                run_graph(
+                    ["-hide_banner", "-loglevel", "error", "-y", "-copyts", "-f", "lavfi",
+                     "-i", f"aevalsrc={burst}|{burst}:s=44100:d=3,asetpts=PTS+{start}/TB"],
+                    audio_chain.filter_graph("0:a", "out", -16.0, -1.0),
+                    ["-map", "[out]", "-c:a", "pcm_s16le", "-f", "matroska", str(output)],
                 )
                 probed = subprocess.run(
                     [shutil.which("ffprobe") or "ffprobe", "-v", "error", "-show_entries", "stream=start_time", "-of", "csv=p=0", str(output)],

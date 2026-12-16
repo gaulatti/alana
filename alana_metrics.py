@@ -20,8 +20,16 @@ from typing import Iterable, Iterator
 HISTOGRAM_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120)
 HTTP_METHODS = frozenset({"GET", "POST", "PUT", "OTHER"})
 HTTP_ROUTES = frozenset(
-    {"metrics", "lifecycle", "filler", "live_profile", "destinations", "recording", "tape", "unknown"}
+    {"metrics", "lifecycle", "filler", "live_profile", "destinations", "recording", "tape", "mcp", "oauth", "unknown"}
 )
+# MCP endpoint and sign-in proxy: closed label sets; anything else is recorded as "other".
+MCP_AUTH_RESULTS = frozenset(
+    {"allowed", "denied", "unauthenticated", "malformed", "undecidable", "rate_limited", "other"}
+)
+MCP_TOOL_NAMES = frozenset({"get_program", "list_destinations", "get_health", "other"})
+MCP_TOOL_RESULTS = frozenset({"success", "failure", "other"})
+MCP_OAUTH_STEPS = frozenset({"discovery", "register", "authorize", "callback", "token", "other"})
+MCP_OAUTH_RESULTS = frozenset({"success", "refused", "unavailable", "other"})
 STATUS_CLASSES = frozenset({"1xx", "2xx", "3xx", "4xx", "5xx", "unknown"})
 DEPENDENCY_OPERATIONS = frozenset(
     {"start", "stop", "prepare", "filler_status", "destination_reload", "status"}
@@ -286,6 +294,28 @@ class Metrics:
             {"action": RECORDING_COMMAND_ACTIONS, "result": RECORDING_COMMAND_RESULTS},
         )
 
+    def observe_mcp_auth(self, result: str) -> None:
+        normalized = result if result in MCP_AUTH_RESULTS else "other"
+        self._increment("alana_mcp_auth_total", {"result": normalized}, {"result": MCP_AUTH_RESULTS})
+
+    def observe_mcp_tool_call(self, tool: str, result: str) -> None:
+        normalized_tool = tool if tool in MCP_TOOL_NAMES else "other"
+        normalized_result = result if result in MCP_TOOL_RESULTS else "other"
+        self._increment(
+            "alana_mcp_tool_calls_total",
+            {"tool": normalized_tool, "result": normalized_result},
+            {"tool": MCP_TOOL_NAMES, "result": MCP_TOOL_RESULTS},
+        )
+
+    def observe_mcp_oauth(self, step: str, result: str) -> None:
+        normalized_step = step if step in MCP_OAUTH_STEPS else "other"
+        normalized_result = result if result in MCP_OAUTH_RESULTS else "other"
+        self._increment(
+            "alana_mcp_oauth_total",
+            {"step": normalized_step, "result": normalized_result},
+            {"step": MCP_OAUTH_STEPS, "result": MCP_OAUTH_RESULTS},
+        )
+
     def observe_reconcile(self, result: str) -> None:
         self._increment("alana_reconcile_cycles_total", {"result": result}, {"result": RECONCILE_RESULTS})
 
@@ -388,6 +418,9 @@ class Metrics:
             "alana_dependency_operations_total": "Croccante control operations by bounded outcome.",
             "alana_lifecycle_commands_total": "Lifecycle commands by bounded action and result.",
             "alana_recording_commands_total": "Recording commands by bounded action and result.",
+            "alana_mcp_auth_total": "MCP endpoint authorization decisions by bounded result.",
+            "alana_mcp_tool_calls_total": "MCP read tool calls by bounded tool and result.",
+            "alana_mcp_oauth_total": "MCP sign-in proxy steps by bounded step and result.",
             "alana_reconcile_cycles_total": "Lifecycle reconciliation cycles by result.",
             "alana_filler_preparations_total": "Filler preparation and reconciliation outcomes.",
             "alana_filler_profile_bindings_total": "Filler readiness checks against the effective live profile, by bounded operation and result.",

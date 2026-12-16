@@ -192,6 +192,16 @@ the independent recorder reaches Requested or Active. It fails closed when the
 shared publication pipeline is not ready or the disk
 preflight fails. Recording health never changes publication lifecycle state.
 
+## MCP endpoint
+
+The private control server also serves a read-only Model Context Protocol endpoint at
+`POST /mcp`, with the OAuth sign-in proxy beside it. Credentials are Pompeii JWTs or
+`pmp_pat_` personal access tokens, checked against the `alana:programs:read` key. The
+endpoint runs on the official `mcp` SDK, pinned in `requirements-mcp.txt`. Production
+authorization and sign-in are not yet connected: until they are, requests fail closed
+with `503`. See [docs/mcp.md](docs/mcp.md) for connecting, the tool and permission
+table, the read-only rule, and the metrics.
+
 ## Private taping
 
 `POST .../tape/start` launches the same browser and audio
@@ -604,6 +614,9 @@ RTMP legs are aggregated into configured, healthy, and progressing counts.
 | `alana_live_profile_state` | One-hot live-profile publication | `state` (`published`, `unqualified`) |
 | `alana_destination_operations_total` | Destination reload validation outcomes | `action`, `result` |
 | `alana_recording_commands_total` | Recording Start/Stop outcomes | `action`, `result` |
+| `alana_mcp_auth_total` | MCP endpoint authorization decisions | `result` (`allowed`, `denied`, `unauthenticated`, `malformed`, `undecidable`, `rate_limited`, `other`) |
+| `alana_mcp_tool_calls_total` | MCP read tool calls | `tool` (`get_program`, `list_destinations`, `get_health`, `other`), `result` (`success`, `failure`, `other`) |
+| `alana_mcp_oauth_total` | MCP sign-in proxy steps | `step` (`discovery`, `register`, `authorize`, `callback`, `token`, `other`), `result` (`success`, `refused`, `unavailable`, `other`) |
 | `alana_unrecognized_input_total` | Inputs ignored because Alana does not recognize them | `boundary` (`filler_profile`, `filler_status`, `destinations_start`, `destinations_reload`, `command_body`), `kind` (`unknown_field`, `unknown_value`, `unexpected_body`) |
 | `alana_lifecycle_state` | One-hot actual lifecycle state | `state` |
 | `alana_filler_active` | Whether the current session is bound to a prepared version | none |

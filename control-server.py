@@ -1818,6 +1818,24 @@ class TapeController:
 MANAGER: LifecycleManager | None = None
 RECORDER: RecordingController | None = None
 TAPE: TapeController | None = None
+# McpEndpoint and OAuthProxy annotations are strings only: their modules load lazily.
+MCP_ENDPOINT: McpEndpoint | None = None
+OAUTH_PROXY: OAuthProxy | None = None
+MCP_PATH = "/mcp"
+# The MCP and sign-in modules and the mcp SDK are optional at runtime (the image may not
+# ship them), so their routes are named here and answer 503 when the surface is absent.
+SIGN_IN_PATHS = frozenset(
+    {
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource",
+        "/oauth/register",
+        "/oauth/authorize",
+        "/oauth/callback",
+        "/oauth/token",
+    }
+)
+PUBLIC_PATHS = frozenset({MCP_PATH}) | SIGN_IN_PATHS
+PUBLIC_UNAVAILABLE_RETRY_SECONDS = "5"
 
 
 def manager() -> LifecycleManager:
@@ -1836,6 +1854,44 @@ def recorder() -> RecordingController:
     if RECORDER is None:
         raise RuntimeError("recording controller is not initialized")
     return RECORDER
+
+
+def build_mcp_endpoint() -> McpEndpoint:
+    # Imported here, not at module load, so the control server starts without the MCP
+    # modules or the SDK (the image ships neither yet) and the other control tests run too.
+    from alana_mcp import McpEndpoint as SdkMcpEndpoint
+    from alana_pompeii import Authorizer
+
+    return SdkMcpEndpoint(
+        program_id=PROGRAM_ID,
+        lifecycle=lambda: manager().view(),
+        live_profile=lambda: manager().live_profile,
+        authorizer=Authorizer(),
+        metrics=METRICS,
+    )
+
+
+def build_oauth_proxy() -> OAuthProxy:
+    from alana_mcp_oauth import OAuthProxy
+
+    return OAuthProxy(metrics=METRICS)
+
+
+def build_optional_surface(name: str, build: Callable[[], object]) -> object | None:
+    """Build one public surface; a missing module or SDK leaves it absent (503), not a crash."""
+    try:
+        return build()
+    except ImportError as error:
+        print(f"[control] {name} unavailable: missing module {error.name or 'unknown'}", flush=True)
+        return None
+
+
+def mcp_endpoint() -> McpEndpoint | None:
+    return MCP_ENDPOINT
+
+
+def oauth_proxy() -> OAuthProxy | None:
+    return OAUTH_PROXY
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1940,6 +1996,51 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def serve_public(self, method: str) -> bool:
+        """Serve /mcp and the sign-in proxy; False leaves the path to the lifecycle routes."""
+        path = urlsplit(self.path).path
+        if path not in PUBLIC_PATHS:
+            return False
+        started = time.monotonic()
+        route = "mcp" if path == MCP_PATH else "oauth"
+        surface = mcp_endpoint() if path == MCP_PATH else oauth_proxy()
+        if surface is None:
+            # Fail closed: the module or SDK is not installed, so nothing is decided or served.
+            status = 503
+            body = json.dumps({"error": f"{route} unavailable"}).encode()
+            headers: Iterable[tuple[str, str]] = (
+                ("Content-Type", "application/json"),
+                ("Cache-Control", "no-store"),
+                ("Retry-After", PUBLIC_UNAVAILABLE_RETRY_SECONDS),
+            )
+        else:
+            from alana_mcp_http import MAX_BODY_BYTES, Request as PublicRequest
+
+            try:
+                declared = max(0, int(self.headers.get("Content-Length", "0")))
+            except ValueError:
+                declared = 0
+            request = PublicRequest(
+                method=method,
+                path=path,
+                query=urlsplit(self.path).query,
+                headers={name.lower(): value for name, value in self.headers.items()},
+                body=self.rfile.read(declared) if 0 < declared <= MAX_BODY_BYTES else b"",
+                declared_length=declared,
+                client=self.client_address[0],
+            )
+            response = surface.handle(request)
+            status, body, headers = response.status, response.body, response.headers
+        self.response_status = status
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        METRICS.observe_http(method, route, status, time.monotonic() - started)
+        return True
+
     def authorize(self) -> bool:
         expected = read_text(CONTROL_TOKEN_FILE)
         supplied = self.headers.get("Authorization", "")
@@ -1962,6 +2063,8 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self) -> None:  # noqa: N802
+        if self.serve_public("GET"):
+            return
         started = time.monotonic()
         self.response_status = 500
         path = urlsplit(self.path).path
@@ -2101,7 +2204,13 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             METRICS.observe_http("PUT", route, self.response_status, time.monotonic() - started)
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        if not self.serve_public("DELETE"):
+            self.send_error(501, "Unsupported method ('DELETE')")
+
     def do_POST(self) -> None:  # noqa: N802
+        if self.serve_public("POST"):
+            return
         started = time.monotonic()
         self.response_status = 500
         path = urlsplit(self.path).path
@@ -2202,7 +2311,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    global MANAGER, RECORDER, TAPE
+    global MANAGER, RECORDER, TAPE, MCP_ENDPOINT, OAUTH_PROXY
     subprocess.run(["/usr/local/bin/validate-config.sh"], check=True)
     MANAGER = LifecycleManager(
         StateStore(),
@@ -2224,6 +2333,11 @@ def main() -> None:
         STATE_DIR / "recordings",
     )
     manager().tape_active = TAPE.is_active
+    # Without a Pompeii client every MCP decision is undecidable (503), and the sign-in
+    # proxy has no Cognito seams, so both fail closed until the owner items are settled.
+    # Without the modules or the mcp SDK in the image, both are absent and answer 503.
+    MCP_ENDPOINT = build_optional_surface("mcp", build_mcp_endpoint)
+    OAUTH_PROXY = build_optional_surface("oauth", build_oauth_proxy)
     server = ThreadingHTTPServer((CONTROL_BIND, CONTROL_PORT), Handler)
     signal.signal(signal.SIGTERM, interrupt_for_shutdown)
     print(

@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import shutil
@@ -6,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -21,6 +23,89 @@ from recording import (
     run_supervisor,
     synthetic_smoke,
 )
+
+
+# FFmpeg 7.1 checks for SIGINT and SIGTERM only inside its keyboard handling,
+# which -nostdin turns off: such an ffmpeg ignores the recorder's graceful stop
+# until it is killed, and the killed segment is quarantined. ffmpeg 5.1, which
+# production ships (Debian bookworm), stops on SIGINT with -nostdin. On a host
+# whose ffmpeg has the defect, a capture test that stops the recorder runs the
+# real ffmpeg through a shim that drops -nostdin and reads stdin from /dev/null:
+# the same capture, with no terminal input, and a stop that ffmpeg honours.
+FFMPEG_SHIM = """#!/bin/sh
+for argument do
+    shift
+    [ "$argument" = -nostdin ] || set -- "$@" "$argument"
+done
+exec {ffmpeg} "$@" </dev/null
+"""
+
+
+def ffmpeg_ignores_signals_without_stdin(ffmpeg: str | None = None, *, settle: float = 1.0, timeout: float = 3.0) -> bool:
+    """True when this host's ffmpeg keeps running after SIGINT under -nostdin."""
+    command = [ffmpeg or shutil.which("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin",
+               "-f", "lavfi", "-i", "anullsrc", "-f", "null", "-"]
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(settle)
+        process.send_signal(signal.SIGINT)
+        process.wait(timeout=timeout)
+        return False
+    except subprocess.TimeoutExpired:
+        return True
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def ffmpeg_stop_environment(directory: Path, ignores_signals=ffmpeg_ignores_signals_without_stdin) -> dict[str, str]:
+    """Environment for a capture the recorder must stop: the real ffmpeg, or the shim above when it ignores the stop."""
+    if not ignores_signals():
+        return {}
+    shim = directory / "ffmpeg"
+    shim.write_text(FFMPEG_SHIM.format(ffmpeg=shutil.which("ffmpeg")))
+    shim.chmod(0o755)
+    return {"PATH": f"{directory}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+
+class FfmpegStopEnvironmentTests(unittest.TestCase):
+    def test_a_host_ffmpeg_that_stops_on_sigint_runs_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(ffmpeg_stop_environment(Path(directory), lambda: False), {})
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_a_host_ffmpeg_that_ignores_sigint_runs_through_the_shim(self):
+        with tempfile.TemporaryDirectory() as directory, patch("shutil.which", return_value="/usr/bin/ffmpeg"):
+            environment = ffmpeg_stop_environment(Path(directory), lambda: True)
+            shim = Path(directory) / "ffmpeg"
+            self.assertTrue(environment["PATH"].startswith(f"{directory}{os.pathsep}"))
+            self.assertTrue(os.access(shim, os.X_OK))
+            self.assertIn("exec /usr/bin/ffmpeg \"$@\" </dev/null", shim.read_text())
+
+    def test_the_shim_drops_only_nostdin_and_keeps_every_other_argument(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shim = Path(directory) / "ffmpeg"
+            shim.write_text(FFMPEG_SHIM.format(ffmpeg="printf '%s\\n'"))
+            shim.chmod(0o755)
+            result = subprocess.run([str(shim), "-y", "-nostdin", "-i", "a b", "-nostdin", "out"], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.splitlines(), ["-y", "-i", "a b", "out"])
+
+    @patch("subprocess.Popen")
+    def test_the_probe_reports_whether_ffmpeg_stopped_on_sigint(self, popen):
+        process = popen.return_value
+        process.wait.return_value = 255
+        process.poll.return_value = 255
+        self.assertFalse(ffmpeg_ignores_signals_without_stdin("ffmpeg", settle=0))
+        self.assertIn("-nostdin", popen.call_args.args[0])
+        process.send_signal.assert_called_once_with(signal.SIGINT)
+        process.kill.assert_not_called()
+
+        process.reset_mock()
+        process.wait.side_effect = [subprocess.TimeoutExpired("ffmpeg", 3), 0]
+        process.poll.return_value = None
+        self.assertTrue(ffmpeg_ignores_signals_without_stdin("ffmpeg", settle=0))
+        process.kill.assert_called_once_with()
 
 
 class RecordingContractTests(unittest.TestCase):
@@ -399,6 +484,9 @@ class RecordingContractTests(unittest.TestCase):
             "RECORDING_VIDEO_BITRATE": "500k",
             "RECORDING_AUDIO_BITRATE": "64k",
         }
+        shims = tempfile.TemporaryDirectory()
+        self.addCleanup(shims.cleanup)
+        environment.update(ffmpeg_stop_environment(Path(shims.name)))
         publication = subprocess.Popen(["sleep", "60"])
         controller = None
         try:
@@ -951,3 +1039,665 @@ class RecordingAudioChainTests(unittest.TestCase):
         with patch("recording.monitor_loudness", side_effect=lambda stream, path: (next(stream), (_ for _ in ()).throw(OSError("read-only")))):
             meter(lines, self.root / "loudness" / "recording.json")
         self.assertEqual(list(lines), [])
+
+
+class ScriptedEvent:
+    """threading.Event stand-in for run_supervisor: every wait returns at once, as scripted.
+
+    A scripted wait is True (shutdown requested), False (keep going), "stop" (return
+    False, then report shutdown), or a callable run before returning False.
+    """
+
+    def __init__(self, waits=(), preset=False):
+        self.flag = preset
+        self.waits = list(waits)
+
+    def set(self):
+        self.flag = True
+
+    def is_set(self):
+        return self.flag
+
+    def wait(self, _timeout=None):
+        if not self.waits:
+            return self.flag
+        step = self.waits.pop(0)
+        if callable(step):
+            step()
+            return False
+        if step == "stop":
+            self.flag = True
+            return False
+        self.flag = self.flag or step
+        return step
+
+
+class RecordingHelperUnitTests(unittest.TestCase):
+    """recording.py helpers with the filesystem in a temporary directory and every process mocked."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_json_lines_are_appended_one_per_record(self):
+        from recording import append_json_line
+
+        path = self.root / "nested" / "manifest.jsonl"
+        append_json_line(path, {"sequence": 1})
+        append_json_line(path, {"sequence": 2})
+        self.assertEqual([json.loads(line)["sequence"] for line in path.read_text().splitlines()], [1, 2])
+
+    def test_positive_settings_refuse_zero_and_text(self):
+        from recording import parse_positive
+
+        for value in ("0", "x", "-1"):
+            with self.subTest(value=value), patch.dict(os.environ, {"RECORDING_TEST_VALUE": value}):
+                with self.assertRaises(ValueError):
+                    parse_positive("RECORDING_TEST_VALUE", 5)
+        self.assertEqual(parse_positive("RECORDING_UNSET_TEST_VALUE", 5), 5)
+
+    def test_tree_size_skips_unreadable_entries_and_survives_an_unreadable_tree(self):
+        from recording import tree_size
+
+        unreadable = Mock()
+        unreadable.is_file.side_effect = OSError("gone")
+        readable = Mock()
+        readable.is_file.return_value = True
+        readable.is_symlink.return_value = False
+        readable.stat.return_value.st_size = 7
+        root = Mock()
+        root.rglob.return_value = [unreadable, readable]
+        self.assertEqual(tree_size(root), 7)
+        root.rglob.side_effect = OSError("unreadable")
+        self.assertEqual(tree_size(root), 0)
+
+    def test_an_invalid_operation_has_no_directory(self):
+        with self.assertRaises(ValueError):
+            RecordingStore(self.root).operation_dir("../escape")
+
+    def test_an_unknown_persisted_state_loads_as_a_corrupt_manifest(self):
+        store = RecordingStore(self.root)
+        store.state_file.write_text(json.dumps({"state": "exploded", "operationId": None}), encoding="utf-8")
+        state = store.load()
+        self.assertEqual((state["state"], state["error"]), ("failed", "manifest-corrupt"))
+
+    def test_retention_reads_finish_times_and_skips_unstattable_directories(self):
+        class Directory:
+            def __init__(self, name, mtime=None):
+                self.name = name
+                self.mtime = mtime
+
+            def __lt__(self, other):
+                return self.name < other.name
+
+            def __truediv__(self, child):
+                return (self.name, child)
+
+            def is_dir(self):
+                return True
+
+            def stat(self):
+                if self.mtime is None:
+                    raise OSError("vanished")
+                return Mock(st_mtime=self.mtime)
+
+        recent = time.time()
+        old = time.time() - 7200
+        directories = [
+            Directory("a-unstattable"),
+            Directory("b-finished-long-ago", recent),
+            Directory("c-unparseable-finish", old),
+            Directory("d-no-finish-time", recent),
+            Directory("e-finished-just-now", old),
+        ]
+        summaries = {
+            ("b-finished-long-ago", "manifest.json"): {"finalizedAt": "2000-01-01T00:00:00Z"},
+            ("c-unparseable-finish", "manifest.json"): {"stoppedAt": "not-a-time"},
+            ("d-no-finish-time", "manifest.json"): {"stoppedAt": 5},
+            ("e-finished-just-now", "manifest.json"): {"finalizedAt": datetime_now_z()},
+        }
+        store = Mock()
+        store.operations_dir.iterdir.return_value = directories
+        with patch("recording.read_json", side_effect=summaries.get), patch("recording.shutil.rmtree") as rmtree:
+            removed = cleanup_retention(store, 1, None)
+        self.assertEqual(removed, 2)
+        self.assertEqual([call.args[0].name for call in rmtree.call_args_list], ["b-finished-long-ago", "c-unparseable-finish"])
+
+    def test_frame_rates_are_closed_text(self):
+        from recording import frame_rate
+
+        self.assertEqual(frame_rate("30000/1001"), "30000/1001")
+        self.assertEqual(frame_rate("30/0"), "unknown")
+        self.assertEqual(frame_rate(30), "unknown")
+
+    def probe(self, payload, path=None):
+        from recording import probe_media
+
+        if path is None:
+            path = Mock()
+            path.stat.return_value.st_size = 1
+        answer = subprocess.CompletedProcess([], 0, stdout=json.dumps(payload), stderr="")
+        with patch("recording.subprocess.run", return_value=answer) as run:
+            result = probe_media(path)
+        self.assertEqual(run.call_args.args[0][0], "ffprobe")
+        return result
+
+    def test_probe_media_reads_bounded_metadata(self):
+        path = Mock()
+        path.stat.return_value.st_size = 99
+        path.__str__ = Mock(return_value="segment-000000.mkv")
+        payload = {
+            "format": {"duration": "2.5"},
+            "streams": ["noise", {"codec_type": "video", "codec_name": "h264", "width": 640, "height": 360, "r_frame_rate": "30/1"},
+                        {"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000", "channels": 2}],
+        }
+        self.assertEqual(
+            self.probe(payload, path),
+            {"durationSeconds": 2.5, "bytes": 99, "videoCodec": "h264", "audioCodec": "aac", "width": 640, "height": 360,
+             "fps": "30/1", "audioRate": 48000, "audioChannels": 2},
+        )
+        sparse = {"format": {"duration": "1", "size": "5"}, "streams": [{"codec_type": "video"}, {"codec_type": "audio"}]}
+        self.assertEqual(self.probe(sparse)["videoCodec"], "unknown")
+
+    def test_probe_media_refuses_incomplete_or_empty_media(self):
+        video = {"codec_type": "video"}
+        audio = {"codec_type": "audio"}
+        for payload in (
+            ["streams"],
+            {"streams": [video, audio]},
+            {"format": {"duration": "1", "size": "1"}, "streams": [video]},
+            {"format": {"duration": "0", "size": "1"}, "streams": [video, audio]},
+            {"format": {"duration": "1", "size": "0"}, "streams": [video, audio]},
+            {"format": {"duration": "1", "size": "1"}, "streams": [audio, "noise"]},
+        ):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                self.probe(payload)
+
+    def test_segment_sequences_come_only_from_segment_names(self):
+        from recording import segment_sequence
+
+        self.assertEqual(segment_sequence(Path("segment-000012.mkv")), 12)
+        with self.assertRaises(ValueError):
+            segment_sequence(Path("segment-12.mkv"))
+
+    def test_manifest_records_refuse_corrupt_lines(self):
+        path = self.root / "manifest.jsonl"
+        path.write_text('{"sequence": 0}\n{"sequence": 1}\n', encoding="utf-8")
+        self.assertEqual([item["sequence"] for item in manifest_records(path)], [0, 1])
+        for text in ("{not json\n", "[1]\n", '{"sequence": "1"}\n'):
+            with self.subTest(text=text):
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    manifest_records(path)
+
+    def test_a_finished_summary_is_saved_with_the_latest_segment_metadata(self):
+        from recording import refresh_summary
+
+        store = Mock()
+        state = {"state": "complete"}
+        records = [{"bytes": 2, "durationSeconds": 1.0, "videoCodec": "old"},
+                   {"bytes": 3, "durationSeconds": 2.0, "videoCodec": "h264", "width": 640}]
+        refresh_summary(store, state, records)
+        store.save.assert_called_once_with(state)
+        store.save_active_progress.assert_not_called()
+        self.assertEqual((state["segmentCount"], state["bytes"], state["durationSeconds"]), (2, 5, 3.0))
+        self.assertEqual((state["videoCodec"], state["width"], state["height"]), ("h264", 640, None))
+
+    def test_harvest_records_new_segments_and_quarantines_unreadable_ones(self):
+        store = RecordingStore(self.root)
+        operation = store.operation_dir("f" * 16)
+        operation.mkdir()
+        for sequence in range(4):
+            (operation / f"segment-{sequence:06d}.mkv").write_bytes(b"segment %d" % sequence)
+        (operation / "segment-x.mkv").write_bytes(b"not a segment")
+        (operation / "manifest.jsonl").write_text('{"sequence": 0, "file": "segment-000000.mkv"}\n', encoding="utf-8")
+        state = {"state": "complete", "operationId": "f" * 16, "errors": 0}
+        metadata = {"durationSeconds": 1.0, "bytes": 9, "videoCodec": "h264", "audioCodec": "aac", "width": 640,
+                    "height": 360, "fps": "30/1", "audioRate": 48000, "audioChannels": 2}
+
+        def probe(path):
+            if path.name == "segment-000001.mkv":
+                return metadata
+            raise ValueError("unreadable")
+
+        real_replace = os.replace
+
+        def replace(source, target):
+            if str(target).endswith("segment-000003.mkv.corrupt"):
+                raise OSError("read-only")
+            return real_replace(source, target)
+
+        with patch("recording.probe_media", side_effect=probe), patch("recording.os.replace", side_effect=replace):
+            records = harvest_segments(store, state, include_latest=True)
+        self.assertEqual([item["sequence"] for item in records], [0, 1])
+        self.assertEqual(len(records[1]["sha256"]), 64)
+        self.assertEqual(state["errors"], 2)
+        self.assertTrue((operation / "segment-000002.mkv.corrupt").exists())
+        self.assertTrue((operation / "segment-000003.mkv").exists(), "a quarantine that cannot be renamed leaves the file")
+        self.assertEqual(len(manifest_records(operation / "manifest.jsonl")), 2)
+
+    def test_capture_refuses_an_unusable_frame_rate(self):
+        for fps in ("abc", "1/0", "0"):
+            with self.subTest(fps=fps), patch.dict(os.environ, {"FPS": fps}), self.assertRaises(ValueError):
+                capture_command(self.root, 0, 5)
+
+    def test_capture_environment_finds_the_pulse_server(self):
+        from recording import capture_environment
+
+        base = {"XDG_RUNTIME_DIR": str(self.root)}
+        info = subprocess.CompletedProcess([], 0, stdout="Server Name: pulse\nServer String: unix:/run/pulse\nOther: x\n", stderr="")
+        with patch.dict(os.environ, base, clear=True), patch("recording.subprocess.run", return_value=info):
+            self.assertEqual(capture_environment()["PULSE_SERVER"], "unix:/run/pulse")
+        silent = subprocess.CompletedProcess([], 0, stdout="Server Name: pulse\n", stderr="")
+        with patch.dict(os.environ, base, clear=True), patch("recording.subprocess.run", return_value=silent):
+            self.assertNotIn("PULSE_SERVER", capture_environment())
+        with patch.dict(os.environ, base, clear=True), patch("recording.subprocess.run", side_effect=OSError("no pactl")):
+            self.assertNotIn("PULSE_SERVER", capture_environment())
+            (self.root / "pulse").mkdir()
+            (self.root / "pulse" / "native").write_bytes(b"")
+            self.assertEqual(capture_environment()["PULSE_SERVER"], f"unix:{self.root / 'pulse' / 'native'}")
+
+    def test_next_sequence_ignores_files_that_only_look_like_segments(self):
+        (self.root / "segment-000002.mkv").write_bytes(b"closed")
+        (self.root / "segment-notes.txt").write_bytes(b"other")
+        self.assertEqual(next_sequence(self.root), 3)
+
+    def test_a_controller_starts_its_monitor_thread_by_default(self):
+        with patch("recording.threading.Thread") as thread:
+            RecordingController(self.root, ready=lambda: True)
+        self.assertTrue(thread.call_args.kwargs["daemon"])
+        thread.return_value.start.assert_called_once_with()
+
+    def test_dropped_frames_are_the_highest_reported(self):
+        from recording import read_dropped_frames
+
+        progress = self.root / "capture-progress.txt"
+        progress.write_text("drop_frames=2\nframe=9\ndrop_frames=5\ndrop_frames=x\n", encoding="utf-8")
+        self.assertEqual(read_dropped_frames(progress), 5)
+        self.assertEqual(read_dropped_frames(self.root / "missing.txt"), 0)
+
+    def test_terminate_stops_gracefully_then_kills(self):
+        from recording import terminate_process
+
+        finished = Mock()
+        finished.poll.return_value = 0
+        terminate_process(finished)
+        finished.send_signal.assert_not_called()
+
+        graceful = Mock()
+        graceful.poll.return_value = None
+        terminate_process(graceful, timeout=1)
+        graceful.send_signal.assert_called_once_with(signal.SIGINT)
+        graceful.kill.assert_not_called()
+
+        stubborn = Mock()
+        stubborn.poll.return_value = None
+        stubborn.wait.side_effect = [subprocess.TimeoutExpired("ffmpeg", 1), 0]
+        terminate_process(stubborn, timeout=1)
+        stubborn.kill.assert_called_once_with()
+
+    def test_finalization_without_segments_fails_even_when_no_manifest_can_be_written(self):
+        from recording import finalize_recording
+
+        store = RecordingStore(self.root)
+        state = {"state": "active", "operationId": "not-an-operation", "errors": 0}
+        with patch("recording.harvest_segments", return_value=[]), patch("recording.log_event"):
+            self.assertFalse(finalize_recording(store, state))
+        self.assertEqual((state["state"], state["error"]), ("failed", "finalize-failed"))
+
+
+def datetime_now_z():
+    from recording import now
+
+    return now()
+
+
+class SupervisorPathTests(unittest.TestCase):
+    """run_supervisor's lifecycle paths, with capture, disk, harvest and finalization mocked."""
+
+    OPERATION = "e" * 16
+    HEALTHY = {"healthy": True, "freeBytes": 100, "usageBytes": 1, "quotaBytes": 1000, "minFreeBytes": 10}
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.store = RecordingStore(self.root)
+        self.store.operation_dir(self.OPERATION).mkdir()
+        self.handlers = {}
+        environment = patch.dict(os.environ, {"RECORDING_QUOTA_BYTES": "1000", "RECORDING_MIN_FREE_BYTES": "10", "RECORDING_MAX_RESTARTS": "2"})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def save(self, state="requested", operation_id=None, **extra):
+        self.store.save({
+            "enabled": True, "state": state, "operationId": operation_id or self.OPERATION, "segmentCount": 0, "bytes": 0,
+            "durationSeconds": 0.0, "droppedFrames": 0, "errors": 0, "restarts": 0, "finalizationState": "not-requested", **extra,
+        })
+
+    def supervise(self, *, event=None, disks=(), harvest=None, polls=(), on_start=None, finalize=True, operation=None):
+        process = Mock(pid=4321)
+        polls = list(polls)
+        process.poll.side_effect = lambda: polls.pop(0) if polls else 0
+        disks = list(disks)
+        event = event or ScriptedEvent()
+
+        def start_capture(_command):
+            if on_start:
+                on_start()
+            return process
+
+        with (
+            patch("recording.threading.Event", return_value=event),
+            patch("recording.signal.signal", side_effect=lambda signum, handler: self.handlers.__setitem__(signum, handler)),
+            patch("recording.disk_snapshot", side_effect=lambda *_: disks.pop(0) if disks else dict(self.HEALTHY)),
+            patch("recording.harvest_segments", side_effect=harvest or (lambda store, state, include_latest: [])),
+            patch("recording.capture_command", return_value=["ffmpeg"]),
+            patch("recording.start_capture", side_effect=start_capture),
+            patch("recording.terminate_process") as terminate,
+            patch("recording.read_dropped_frames", return_value=0),
+            patch("recording.finalize_recording", return_value=finalize) as finalized,
+            patch("recording.log_event"),
+        ):
+            result = run_supervisor(self.root, operation or self.OPERATION)
+        return result, terminate, finalized
+
+    def test_only_the_current_live_operation_is_supervised(self):
+        self.save("idle")
+        self.assertEqual(self.supervise()[0], 2)
+        self.save("requested")
+        self.assertEqual(self.supervise(operation="f" * 16)[0], 2)
+
+    def test_a_finalizing_operation_is_finalized_and_signals_request_shutdown(self):
+        event = ScriptedEvent()
+        for finalize, expected in ((True, 0), (False, 1)):
+            with self.subTest(finalize=finalize):
+                self.save("finalizing")
+                result, _, finalized = self.supervise(event=event, finalize=finalize)
+                self.assertEqual(result, expected)
+                finalized.assert_called_once()
+        self.assertEqual(set(self.handlers), {signal.SIGTERM, signal.SIGINT})
+        self.handlers[signal.SIGTERM](signal.SIGTERM, None)
+        self.assertTrue(event.is_set())
+
+    def test_preflight_refuses_exhausted_disk_and_quota_and_a_corrupt_manifest(self):
+        for disk, error in (({"freeBytes": 1, "usageBytes": 0}, "disk-exhausted"), ({"freeBytes": 100, "usageBytes": 1000}, "quota-exhausted")):
+            with self.subTest(error=error):
+                self.save()
+                self.assertEqual(self.supervise(disks=[disk])[0], 1)
+                self.assertEqual((self.store.load()["state"], self.store.load()["error"]), ("failed", error))
+        self.save()
+
+        def corrupt(store, state, include_latest):
+            raise ValueError("manifest-corrupt")
+
+        self.assertEqual(self.supervise(harvest=corrupt)[0], 1)
+        self.assertEqual(self.store.load()["error"], "manifest-corrupt")
+
+    def test_a_lifecycle_change_before_capture_starts_is_honoured(self):
+        self.save()
+        result, terminate, finalized = self.supervise(on_start=lambda: self.save("finalizing"))
+        self.assertEqual(result, 0)
+        terminate.assert_called_once()
+        self.assertTrue(finalized.call_args.args[1]["stoppedAt"])
+        self.save()
+        result, _, finalized = self.supervise(on_start=lambda: self.save("complete"))
+        self.assertEqual(result, 2)
+        finalized.assert_not_called()
+
+    def test_another_operation_taking_over_shuts_the_capture_down(self):
+        self.save()
+        event = ScriptedEvent([lambda: self.save("active", operation_id="f" * 16)])
+        result, terminate, _ = self.supervise(event=event, polls=[None, None])
+        self.assertEqual(result, 0)
+        terminate.assert_called_once()
+        self.assertIsNone(self.store.load()["supervisorPid"])
+
+    def test_a_stop_seen_while_capturing_finalizes(self):
+        self.save()
+        result, terminate, finalized = self.supervise(event=ScriptedEvent([lambda: self.save("finalizing")]), polls=[None])
+        self.assertEqual(result, 0)
+        terminate.assert_called_once()
+        finalized.assert_called_once()
+
+    def test_a_corrupt_manifest_while_capturing_fails_once_capture_ends(self):
+        self.save()
+
+        def harvest(store, state, include_latest):
+            if not include_latest and state.get("state") == "active":
+                raise ValueError("manifest-corrupt")
+            return []
+
+        result, terminate, _ = self.supervise(event=ScriptedEvent([False]), harvest=harvest, polls=[None])
+        self.assertEqual(result, 1)
+        terminate.assert_called_once()
+        self.assertEqual(self.store.load()["error"], "manifest-corrupt")
+
+    def test_a_stop_found_by_the_harvest_ends_capture_then_restart_backoff_honours_shutdown(self):
+        self.save()
+
+        def harvest(store, state, include_latest):
+            if not include_latest:
+                state["state"] = "finalizing"
+            return []
+
+        result, terminate, _ = self.supervise(event=ScriptedEvent([False, True]), harvest=harvest, polls=[None])
+        self.assertEqual(result, 0)
+        terminate.assert_called_once()
+        self.assertEqual(self.store.load()["restarts"], 1)
+
+    def test_disk_and_quota_exhaustion_while_capturing_fail_the_recording(self):
+        for disk, error in (({"freeBytes": 1, "usageBytes": 0}, "disk-exhausted"), ({"freeBytes": 100, "usageBytes": 1000}, "quota-exhausted")):
+            with self.subTest(error=error):
+                self.save()
+                result, terminate, _ = self.supervise(event=ScriptedEvent([False]), disks=[dict(self.HEALTHY), disk], polls=[None])
+                self.assertEqual(result, 1)
+                terminate.assert_called_once()
+                self.assertEqual(self.store.load()["error"], error)
+
+    def test_a_refused_progress_save_while_capturing_stops_the_capture(self):
+        self.save()
+        with patch.object(RecordingStore, "save_active_progress", side_effect=[True, False, True]):
+            result, terminate, _ = self.supervise(event=ScriptedEvent([False, True]), polls=[None])
+        self.assertEqual(result, 0)
+        terminate.assert_called_once()
+
+    def test_a_shutdown_during_restart_backoff_ends_supervision(self):
+        self.save()
+        result, _, _ = self.supervise(event=ScriptedEvent(["stop"]), polls=[0])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.store.load()["restarts"], 1)
+        self.save()
+        self.assertEqual(self.supervise(event=ScriptedEvent(preset=True))[0], 0)
+
+
+class RecordingControllerPathTests(unittest.TestCase):
+    """RecordingController commands and supervision, with the supervisor process and disk mocked."""
+
+    OPERATION = "a" * 16
+    HEALTHY = {"healthy": True, "freeBytes": 100, "usageBytes": 1, "quotaBytes": 1000, "minFreeBytes": 10}
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        environment = patch.dict(os.environ, {"RECORDING_QUOTA_BYTES": "1000", "RECORDING_MIN_FREE_BYTES": "10", "RECORDING_MAX_RESTARTS": "2"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        for target in ("recording.log_event",):
+            patcher = patch(target)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def controller(self, ready=True, **options):
+        controller = RecordingController(self.root, ready=lambda: ready, start_monitor=False, **options)
+        self.addCleanup(controller.close)
+        return controller
+
+    def save(self, controller, state, operation_id=None, **extra):
+        controller.store.save({"enabled": True, "state": state, "operationId": operation_id or self.OPERATION,
+                               "errors": 0, "restarts": 0, "finalizationState": "not-requested", **extra})
+
+    def test_spawn_waits_for_readiness_and_for_a_running_supervisor(self):
+        controller = self.controller(ready=False)
+        self.save(controller, "requested")
+        with patch("recording.subprocess.Popen") as popen:
+            controller._spawn()
+            popen.assert_not_called()
+            ready = self.controller()
+            ready.process = Mock()
+            ready.process.poll.return_value = None
+            ready._spawn()
+            popen.assert_not_called()
+
+    def test_spawn_fails_closed_on_an_invalid_operation(self):
+        controller = self.controller()
+        self.save(controller, "requested", operation_id="not-an-operation")
+        with patch("recording.subprocess.Popen") as popen:
+            controller._spawn()
+        popen.assert_not_called()
+        self.assertEqual(controller.store.load()["error"], "manifest-corrupt")
+
+    def test_a_synthetic_controller_spawns_a_synthetic_supervisor(self):
+        controller = self.controller(synthetic=True)
+        self.save(controller, "requested")
+        with patch("recording.subprocess.Popen") as popen:
+            controller._spawn()
+        command = popen.call_args.args[0]
+        self.assertEqual(command[2:], ["supervise", "--root", str(self.root), "--operation", self.OPERATION, "--synthetic"])
+
+    def becomes(self, controller, state, **extra):
+        def spawn():
+            current = controller.store.load()
+            current.update(state=state, **extra)
+            controller.store.save(current)
+        return patch.object(controller, "_spawn", side_effect=spawn)
+
+    def test_start_reports_activity_failure_and_replays(self):
+        controller = self.controller()
+        with patch("recording.disk_snapshot", return_value=dict(self.HEALTHY)), self.becomes(controller, "active"):
+            status, state = controller.command("start", "start-1")
+        self.assertEqual((status, state["commandResult"]["result"]), (202, "accepted"))
+        duplicate_status, duplicate = controller.command("start", "start-1")
+        self.assertEqual(duplicate_status, 202)
+        self.assertTrue(duplicate["commandResult"]["duplicate"])
+        conflict_status, conflict = controller.command("stop", "start-1")
+        self.assertEqual(conflict_status, 409)
+        self.assertEqual(conflict["error"], "idempotency key was already used")
+        status, state = controller.command("start", "start-2")
+        self.assertEqual((status, state["commandResult"]["result"]), (409, "already-active"))
+
+        failing = self.controller()
+        self.save(failing, "idle")
+        with patch("recording.disk_snapshot", return_value=dict(self.HEALTHY)), self.becomes(failing, "failed", error="capture-failed"):
+            status, state = failing.start("start-3")
+        self.assertEqual((status, state["commandResult"]["result"]), (503, "capture-failed"))
+        self.save(failing, "idle")
+        with patch("recording.disk_snapshot", return_value=dict(self.HEALTHY)), self.becomes(failing, "failed"):
+            status, state = failing.start("start-4")
+        self.assertEqual((status, state["commandResult"]["result"]), (503, "capture-failed"))
+
+    def test_start_refuses_an_unready_pipeline_and_an_exhausted_quota(self):
+        status, state = self.controller(ready=False).start("start-unready")
+        self.assertEqual((status, state["commandResult"]["result"]), (409, "pipeline-not-ready"))
+        controller = self.controller()
+        with patch("recording.disk_snapshot", return_value={**self.HEALTHY, "usageBytes": 1000}):
+            status, state = controller.start("start-quota")
+        self.assertEqual((status, state["error"]), (507, "quota-exhausted"))
+
+    def test_stop_refuses_an_idle_recorder_and_replays(self):
+        controller = self.controller()
+        status, state = controller.command("stop", "stop-idle")
+        self.assertEqual((status, state["commandResult"]["result"]), (409, "not-active"))
+        status, state = controller.command("stop", "stop-idle")
+        self.assertTrue(state["commandResult"]["duplicate"])
+
+    def test_stop_signals_the_supervisor_and_reports_a_failed_finalization(self):
+        controller = self.controller()
+        self.save(controller, "active")
+        running = Mock()
+        running.poll.return_value = None
+        controller.process = running
+        with self.becomes(controller, "failed", error="finalize-failed"):
+            status, state = controller.stop("stop-failed")
+        running.send_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual((status, state["commandResult"]["result"]), (500, "finalize-failed"))
+        self.save(controller, "active")
+        with self.becomes(controller, "failed"):
+            status, state = controller.stop("stop-failed-without-reason")
+        self.assertEqual((status, state["commandResult"]["result"]), (500, "finalize-failed"))
+
+    def test_stop_that_never_finishes_times_out_as_failed(self):
+        controller = self.controller()
+        self.save(controller, "active")
+        with patch.object(controller, "_spawn"), patch("recording.time.monotonic", side_effect=[0, 1, 10**6]), patch("recording.time.sleep") as sleep:
+            status, state = controller.stop("stop-timeout")
+        sleep.assert_called_once()
+        self.assertEqual((status, state["error"], state["finalizationState"]), (500, "finalize-failed", "failed"))
+
+    def test_the_monitor_restarts_an_exited_supervisor_until_exhausted(self):
+        controller = self.controller()
+        exited = Mock()
+        exited.poll.return_value = 1
+        for state, restarts, expected in (("active", 0, ("active", 1)), ("active", 2, ("failed", 3)), ("finalizing", 0, ("finalizing", 0))):
+            with self.subTest(state=state, restarts=restarts):
+                self.save(controller, state, restarts=restarts)
+                controller.process = exited
+                with patch.object(controller.closed, "wait", side_effect=[False, True]), patch.object(controller, "_spawn") as spawn:
+                    controller._monitor()
+                spawn.assert_called_once()
+                self.assertIsNone(controller.process)
+                saved = controller.store.load()
+                self.assertEqual((saved["state"], saved["restarts"]), expected)
+        self.save(controller, "active")
+        with patch.object(controller.closed, "wait", side_effect=[False, True]), patch.object(controller, "_spawn") as spawn:
+            controller._monitor()
+        spawn.assert_called_once()
+
+    def test_close_kills_a_supervisor_that_ignores_sigterm(self):
+        controller = self.controller()
+        stubborn = Mock()
+        stubborn.poll.side_effect = [None, 0]
+        stubborn.wait.side_effect = [subprocess.TimeoutExpired("supervisor", 20), 0]
+        controller.process = stubborn
+        controller.close()
+        stubborn.send_signal.assert_called_once_with(signal.SIGTERM)
+        stubborn.kill.assert_called_once_with()
+
+    def test_synthetic_smoke_reports_capture_and_finalization_failures(self):
+        for returncode, finalized, message in ((1, True, "synthetic capture failed"), (0, False, "synthetic finalization failed")):
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as directory, (
+                patch("recording.capture_environment", return_value={})
+            ), patch("recording.subprocess.run", return_value=Mock(returncode=returncode)), (
+                patch("recording.harvest_segments", return_value=[])
+            ), patch("recording.finalize_recording", return_value=finalized):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    synthetic_smoke(Path(directory), 2, 1)
+
+    def test_main_runs_the_supervisor_or_a_bounded_smoke(self):
+        import recording
+
+        with patch("sys.argv", ["recording.py", "supervise", "--root", str(self.root), "--operation", self.OPERATION, "--synthetic"]), \
+                patch("recording.run_supervisor", return_value=3) as supervise, self.assertRaises(SystemExit) as exited:
+            recording.main()
+        self.assertEqual(exited.exception.code, 3)
+        self.assertTrue(supervise.call_args.kwargs["synthetic"])
+        for arguments in (["--seconds", "1"], ["--seconds", "4", "--segment-seconds", "0"], ["--seconds", "4", "--segment-seconds", "4"]):
+            with self.subTest(arguments=arguments), patch("sys.argv", ["recording.py", "smoke", "--root", str(self.root), *arguments]), \
+                    self.assertRaises(SystemExit) as refused:
+                recording.main()
+            self.assertEqual(refused.exception.code, "invalid synthetic smoke duration")
+        output = io.StringIO()
+        with patch("sys.argv", ["recording.py", "smoke", "--root", str(self.root)]), \
+                patch("recording.synthetic_smoke", return_value={"state": "complete"}) as smoke, redirect_stdout(output):
+            recording.main()
+        smoke.assert_called_once_with(self.root, 4, 1)
+        self.assertEqual(json.loads(output.getvalue()), {"state": "complete"})
+
+    def test_the_script_entry_point_runs_main(self):
+        import runpy
+
+        with patch("sys.argv", ["recording.py", "smoke", "--root", str(self.root), "--seconds", "1"]), self.assertRaises(SystemExit) as refused:
+            runpy.run_path(str(Path(__file__).resolve().parents[1] / "recording.py"), run_name="__main__")
+        self.assertEqual(refused.exception.code, "invalid synthetic smoke duration")

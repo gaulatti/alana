@@ -78,6 +78,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y shellcheck ripgrep
           python3 -m pip install --disable-pip-version-check coverage==7.17.0
+          python3 -m pip install --disable-pip-version-check -r requirements-mcp.txt
       - name: Check runtime contract
         run: |
           shellcheck startup.sh validate-config.sh healthcheck.sh test/runtime-contract.sh

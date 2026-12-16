@@ -4,6 +4,8 @@ from unittest import mock
 import importlib.util
 import json
 import os
+import ast
+import sys
 import tempfile
 import threading
 import unittest
@@ -1378,6 +1380,7 @@ class MainWiringTests(unittest.TestCase):
                 mock.patch.object(control, "CroccanteClient"), \
                 mock.patch.object(control, "LifecycleManager") as manager_class, \
                 mock.patch.object(control, "RecordingController") as recorder_class, \
+                mock.patch.object(control, "build_mcp_endpoint"), \
                 mock.patch.object(control, "ThreadingHTTPServer", return_value=server), \
                 mock.patch.object(control.signal, "signal"):
             control.main()
@@ -1386,6 +1389,120 @@ class MainWiringTests(unittest.TestCase):
             self.assertFalse(wired.is_active())
         recorder_class.return_value.close.assert_called_once()
         server.server_close.assert_called_once()
+
+
+# The runtime image (Dockerfile, restricted) copies none of these and installs no pip packages.
+MCP_RUNTIME_MODULES = (
+    "alana_mcp",
+    "alana_mcp_auth",
+    "alana_mcp_http",
+    "alana_mcp_oauth",
+    "alana_mcp_tools",
+    "alana_pompeii",
+    "mcp",
+)
+ROOT = Path(__file__).parents[1]
+
+
+def without_modules(*names):
+    """Make each named module (and its submodules) fail to import, as in the image."""
+    patcher = mock.patch.dict(sys.modules)
+    patcher.start()
+    for key in list(sys.modules):
+        if key.split(".")[0] in names:
+            sys.modules[key] = None
+    for name in names:
+        sys.modules[name] = None
+    return patcher
+
+
+class ImageLayoutTests(unittest.TestCase):
+    """The control server must start in the image as built, without the MCP modules or SDK."""
+
+    def run_main(self):
+        server = mock.Mock()
+        server.serve_forever.side_effect = KeyboardInterrupt
+        output = StringIO()
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(control, "STATE_DIR", Path(temp)), \
+                mock.patch.object(control, "METRICS", mock.Mock()), \
+                mock.patch.object(control, "MCP_ENDPOINT", "unset"), \
+                mock.patch.object(control, "OAUTH_PROXY", "unset"), \
+                mock.patch.object(control.subprocess, "run"), \
+                mock.patch.object(control, "StateStore"), \
+                mock.patch.object(control, "SubprocessPipeline"), \
+                mock.patch.object(control, "CroccanteClient"), \
+                mock.patch.object(control, "LifecycleManager"), \
+                mock.patch.object(control, "RecordingController"), \
+                mock.patch.object(control, "ThreadingHTTPServer", return_value=server), \
+                mock.patch.object(control.signal, "signal"), \
+                redirect_stdout(output):
+            control.main()
+            surfaces = (control.MCP_ENDPOINT, control.OAUTH_PROXY)
+        server.serve_forever.assert_called_once()
+        server.server_close.assert_called_once()
+        return surfaces, output.getvalue()
+
+    def test_control_server_imports_with_only_the_image_files(self):
+        patcher = without_modules(*MCP_RUNTIME_MODULES)
+        self.addCleanup(patcher.stop)
+        fresh_spec = importlib.util.spec_from_file_location("alana_control_image", ROOT / "control-server.py")
+        fresh = importlib.util.module_from_spec(fresh_spec)
+        fresh_spec.loader.exec_module(fresh)
+        self.assertIsNone(fresh.MCP_ENDPOINT)
+        self.assertIsNone(fresh.OAUTH_PROXY)
+        self.assertIn("/mcp", fresh.PUBLIC_PATHS)
+
+    def test_main_starts_without_the_mcp_modules_and_leaves_both_surfaces_absent(self):
+        patcher = without_modules(*MCP_RUNTIME_MODULES)
+        self.addCleanup(patcher.stop)
+        (endpoint, proxy), output = self.run_main()
+        self.assertEqual((endpoint, proxy), (None, None))
+        self.assertIn("[control] mcp unavailable: missing module alana_mcp", output)
+        self.assertIn("[control] oauth unavailable: missing module alana_mcp_oauth", output)
+
+    def test_main_starts_without_the_mcp_sdk_and_keeps_the_sign_in_proxy(self):
+        patcher = without_modules("mcp")
+        self.addCleanup(patcher.stop)
+        (endpoint, proxy), output = self.run_main()
+        self.assertIsNone(endpoint)
+        self.assertIsNotNone(proxy)
+        self.assertEqual(type(proxy).__name__, "OAuthProxy")
+        self.assertIn("[control] mcp unavailable: missing module mcp", output)
+        self.assertNotIn("oauth unavailable", output)
+
+    def test_optional_surface_errors_other_than_imports_still_raise(self):
+        def broken():
+            raise RuntimeError("boom")
+
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            control.build_optional_surface("mcp", broken)
+
+    def test_missing_module_without_a_name_is_reported_as_unknown(self):
+        def missing():
+            raise ImportError("no name")
+
+        with redirect_stdout(StringIO()) as output:
+            self.assertIsNone(control.build_optional_surface("oauth", missing))
+        self.assertIn("oauth unavailable: missing module unknown", output.getvalue())
+
+    def test_every_module_imported_at_load_is_copied_into_the_image(self):
+        copy = next(
+            line for line in (ROOT / "Dockerfile").read_text().splitlines()
+            if line.startswith("COPY ") and " control-server.py " in line
+        )
+        shipped = {Path(name).stem for name in copy.split()[1:-1] if name.endswith(".py")}
+        tree = ast.parse((ROOT / "control-server.py").read_text())
+        loaded = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                loaded.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                loaded.add(node.module.split(".")[0])
+        local = {name for name in loaded if (ROOT / f"{name}.py").exists()}
+        self.assertTrue(local)
+        self.assertLessEqual(local, shipped)
+        self.assertFalse(local & set(MCP_RUNTIME_MODULES))
 
 
 class CroccanteClientContractTests(unittest.TestCase):
