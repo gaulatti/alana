@@ -18,9 +18,9 @@ const SELECT = 'Select accepted coverage configuration';
 const ENFORCE = 'Enforce 100% line and branch coverage';
 const base = 'b'.repeat(40);
 
-function inputs(event, {pullRequestBase = '', before = ''} = {}) {
+function inputs(event, {pullRequestBase = '', before = '', baseSha = ''} = {}) {
   const github = {event_name: event, event: {before, ...(pullRequestBase ? {pull_request: {base: {sha: pullRequestBase}}} : {})}};
-  const render = expression => evaluate(expression, {github}).coerceString();
+  const render = expression => evaluate(expression, {github, inputs: {base_sha: baseSha}}).coerceString();
   const withInputs = step('verify', ENFORCE).with;
   return {baseRef: render(withInputs['coverage-base-ref']), baseline: render(withInputs['coverage-baseline'])};
 }
@@ -37,8 +37,12 @@ test('the required coverage step keeps its name and passes the base configuratio
   assert.deepEqual(inputs('push', {before: base}), {baseRef: base, baseline: 'coverage/baseline.json'});
 });
 
-test('a manual run passes no base ref or baseline, so the engine applies the stricter exact gate', () => {
+test('a manual run without base_sha passes no base ref or baseline, so the engine applies the stricter exact gate', () => {
   assert.deepEqual(inputs('workflow_dispatch'), {baseRef: '', baseline: ''});
+});
+
+test('a dispatched candidate run takes its base ref and baseline from the base_sha input', () => {
+  assert.deepEqual(inputs('workflow_dispatch', {baseSha: base}), {baseRef: base, baseline: 'coverage/baseline.json'});
 });
 
 test('the unit and verify checkouts fetch the history that changed-line coverage diffs against', () => {
