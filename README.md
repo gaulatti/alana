@@ -745,3 +745,22 @@ Clouseau `main` at the start of each run (see
 CI needs these repository secrets: `DEEPSEEK_API_KEY` and `TYPESAFE_API_KEY` for
 the CI reviewer, and `DEPLOYMENT_TOKEN` (a token with contents write access
 from an identity other than `github-actions[bot]`) for automatic repairs.
+
+## Condell render role (stateless mode)
+
+The runtime can start with none of `PROGRAM_ID`, `CHANNEL_BROWSER_URL`, `RTMP_OUTPUTS` or `YOUTUBE_*`. It then idles and serves the condell v1 render role over HTTP/JSON on the control listener (`maxStreams: 1`, source kind `web`). The order is the only source of the page URL, resolution, fps, bitrates and targets.
+
+| Route | Action | Permission |
+|---|---|---|
+| `GET /condell/v1/capabilities` | capabilities (no auth) | none |
+| `PUT /condell/v1/streams/{id}` | apply or renew an order | `condell:stream:apply` |
+| `GET /condell/v1/streams/{id}`, `GET /condell/v1/streams` | status | `condell:stream:read` |
+| `DELETE /condell/v1/streams/{id}?generation=N` | stop | `condell:stream:stop` |
+
+Order body: `{"generation": N, "leaseSeconds": 30..3600, "render": {"source": {"kind": "web", "url": ...}, "width", "height", "fps", "videoKbps", "audioKbps"}, "outputs": [{"id", "url", "key"}]}`. Targets are `rtmp(s)://` URLs without a key plus the key (a PAT narrowed to `condell:stream:publish`); `keyRef` is not supported. Each target has its own supervised copy, so one failing target does not stop the others; status reports `lastError` such as `exited code=1`, never a key.
+
+Errors: 401 unauthenticated, 403 permission-denied, 409 `stream-claimed` / `stale-generation` / `generation-conflict`, 429 `capacity` (a second stream while one is live), 400 invalid order, 503 `authorizer-unavailable`. The first accepted principal (the `principal_id` from `Authorize`) holds the stream until its lease expires or it stops it; the same holder re-sending a higher generation replaces the order. Holder, lease and fencing are in memory only.
+
+Only the fake Authorizer exists today: without a configured Authorizer every action fails closed (503). The gRPC `StreamControl` binding and the Pompeii `Authorize` adapter are an owner decision, not part of this change. Unit tests use the vendored vectors in `test/fixtures/condell-pat-vectors.json`.
+
+The `/v1/programs/{id}/lifecycle…` routes remain only while `PROGRAM_ID` is set; with it unset they return 404. The conformance kit and live RTMP/ffprobe checks are promotion checks and are not run by CI.

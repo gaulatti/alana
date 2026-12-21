@@ -6,8 +6,6 @@ fail() {
     exit 1
 }
 
-[ -n "${PROGRAM_ID:-}" ] || fail "PROGRAM_ID is required"
-[ -n "${CHANNEL_BROWSER_URL:-}" ] || fail "CHANNEL_BROWSER_URL is required"
 [ -n "${CROCCANTE_CONTROL_URL:-}" ] || fail "CROCCANTE_CONTROL_URL is required"
 
 case "${CROCCANTE_CONTROL_URL}" in
@@ -17,10 +15,6 @@ esac
 case "${CROCCANTE_CONTROL_URL}" in
     *@*|*\?*|*\#*) fail "CROCCANTE_CONTROL_URL must not contain credentials, query, or fragment" ;;
 esac
-
-if [ -z "${RTMP_OUTPUTS:-}" ] && [ -z "${YOUTUBE_STREAM_KEY:-}" ]; then
-    fail "RTMP_OUTPUTS or YOUTUBE_STREAM_KEY is required"
-fi
 
 case "${LIVEKIT_ENABLED:-0}" in
     0|1) ;;

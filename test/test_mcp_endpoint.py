@@ -11,6 +11,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+try:
+    import mcp  # noqa: F401
+except ImportError:  # the SDK comes from requirements-mcp.txt, which CI installs
+    raise unittest.SkipTest("mcp SDK not installed")
+
 os.environ.setdefault("PROGRAM_ID", "test-program")
 ROOT = Path(__file__).parents[1]
 

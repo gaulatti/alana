@@ -101,6 +101,14 @@ get_rtmp_outputs() {
     fi
 }
 
+# Idle: a render runtime started without an order, a program or a source serves
+# its control API only (condell render role); control-server.py starts this
+# script again with the order's environment.
+if [ -z "${PROGRAM_ID}" ] && [ -z "${CHANNEL_BROWSER_URL}" ] && [ -z "${RTMP_OUTPUTS}" ]; then
+    echo "[startup] idle: no order and no program" >&2
+    while true; do sleep 60; done
+fi
+
 mkdir -p /run/dbus /tmp/runtime-root
 chmod 700 /tmp/runtime-root
 export XDG_RUNTIME_DIR=/tmp/runtime-root
@@ -256,7 +264,7 @@ rtmp_supervisor() (
             "${rtmp_command[@]}" >/dev/null 2>&1 &
             rtmp_child=$!; echo "${rtmp_child}" >"${pid_file}"
             stall_watchdog "${rtmp_child}" "${progress}" "rtmp-${index}" & rtmp_watcher=$!
-            wait "${rtmp_child}" 2>/dev/null; code=$?; kill "${rtmp_watcher}" 2>/dev/null || true; unlink "${pid_file}" 2>/dev/null || true
+            wait "${rtmp_child}" 2>/dev/null; code=$?; kill "${rtmp_watcher}" 2>/dev/null || true; unlink "${pid_file}" 2>/dev/null || true; echo "${code}" >"/tmp/rtmp-exit-${index}.txt"
             duration=$(( $(date +%s) - started ))
             metric_event restart rtmp exit "${backoff}"
             echo "[rtmp-${index}] copy exited code=${code} duration=${duration}s retry=${backoff}s" >&2
@@ -290,7 +298,7 @@ rtmp_supervisor() (
         fi
         rtmp_child=$!; echo "${rtmp_child}" >"${pid_file}"
         stall_watchdog "${rtmp_child}" "${progress}" "rtmp-${index}" & rtmp_watcher=$!
-        wait "${rtmp_child}" 2>/dev/null; code=$?; kill "${rtmp_watcher}" 2>/dev/null || true; unlink "${pid_file}" 2>/dev/null || true
+        wait "${rtmp_child}" 2>/dev/null; code=$?; kill "${rtmp_watcher}" 2>/dev/null || true; unlink "${pid_file}" 2>/dev/null || true; echo "${code}" >"/tmp/rtmp-exit-${index}.txt"
         duration=$(( $(date +%s) - started ))
         metric_event restart rtmp exit "${backoff}"
         echo "[rtmp-${index}] exited code=${code} duration=${duration}s retry=${backoff}s" >&2

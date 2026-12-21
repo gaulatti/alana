@@ -3,6 +3,11 @@ import json
 import unittest
 from unittest import mock
 
+try:
+    import mcp  # noqa: F401
+except ImportError:  # the SDK comes from requirements-mcp.txt, which CI installs
+    raise unittest.SkipTest("mcp SDK not installed")
+
 from mcp.server.fastmcp import FastMCP
 
 from alana_metrics import Metrics

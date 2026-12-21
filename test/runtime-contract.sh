@@ -50,10 +50,8 @@ env -i PATH="${PATH}" PROGRAM_ID=test-program \
     PIPELINE_READY_TIMEOUT=90 CONTROL_RETRY_SECONDS=5 ALANA_VALIDATE_ONLY=1 \
     bash validate-config.sh | grep -q '\[config\] valid'
 
-if env "${valid_env[@]}" PROGRAM_ID= bash validate-config.sh >/dev/null 2>&1; then
-    echo "missing PROGRAM_ID unexpectedly passed" >&2
-    exit 1
-fi
+# A stateless render runtime needs no program, source or outputs (condell render role).
+env "${valid_env[@]}" PROGRAM_ID= bash validate-config.sh | grep -q '\[config\] valid'
 
 for invalid in RTMP_FANOUT=yes RTMP_FANOUT_BASE_PORT=80 RTMP_FANOUT_BASE_PORT=abc; do
     if env "${valid_env[@]}" "${invalid}" bash validate-config.sh >/dev/null 2>&1; then
@@ -91,7 +89,7 @@ rg -Fqx 'set +e' startup.sh
 rg -q '/tmp/rtmp-\*\.pid' healthcheck.sh
 rg -q 'actual_state.*running' healthcheck.sh
 rg -Fq 'ENTRYPOINT ["/usr/local/bin/control-server.py"]' Dockerfile
-rg -Fq 'COPY startup.sh validate-config.sh healthcheck.sh control-server.py alana_metrics.py audio_chain.py metrics-event.py recording.py /usr/local/bin/' Dockerfile
+rg -Fq 'COPY startup.sh validate-config.sh healthcheck.sh control-server.py condell_auth.py condell_render.py alana_metrics.py audio_chain.py metrics-event.py recording.py /usr/local/bin/' Dockerfile
 rg -q 'alana_state:/var/lib/alana' docker-compose.yml
 rg -q 'METRICS_PATH = "/metrics"' control-server.py
 rg -q 'RECORDING_PATH = .*recording' control-server.py
