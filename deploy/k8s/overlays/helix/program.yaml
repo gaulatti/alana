@@ -1,0 +1,27 @@
+# The one program this Helix runtime renders, and where it sends it.
+#
+# Owner ruling 2026-12-22: for v1 the source is hardcoded here, in config and not in code, to
+# the ModoItaliano program page. The per-order source of alana#45 replaces it: deleting
+# CHANNEL_BROWSER_URL and PROGRAM_ID below is the whole switch.
+#
+# RTMP_OUTPUTS is Croccante's ingest NodePort (pinned chain contract, 192.168.0.99:31935)
+# until a condell render order's target replaces it. CROCCANTE_CONTROL_URL is Croccante's
+# condell NodePort (31951), the only Croccante control endpoint the chain contract opens.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alana
+spec:
+  template:
+    spec:
+      containers:
+        - name: alana
+          env:
+            - name: PROGRAM_ID
+              value: modoitaliano.tv
+            - name: CHANNEL_BROWSER_URL
+              value: https://alcantara.gaulatti.com/program/modoitaliano.tv
+            - name: RTMP_OUTPUTS
+              value: rtmp://192.168.0.99:31935/ingest/modoitaliano.tv
+            - name: CROCCANTE_CONTROL_URL
+              value: http://192.168.0.99:31951

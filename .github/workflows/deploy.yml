@@ -1,0 +1,168 @@
+name: Build → GHCR → Deploy (Helix)
+
+# alana#46-2. A push to main deploys once its CI run ("Alana CI") is green: the image is built
+# and pushed to GHCR, then the helix-deploy runner pins the overlay to that image's digest,
+# applies it and waits for the rollout. A manual dispatch from main does the same.
+on:
+  workflow_run:
+    workflows: [Alana CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ghcr.io/${{ github.repository }}
+  # The commit CI verified (workflow_run), or the dispatched commit.
+  SHIP_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  # ── 1. Build & push the image to GHCR ──────────────────────────────────────
+  build:
+    name: Build & push
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      # The deploy pulls exactly the image built here.
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout the verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHIP_SHA }}
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ env.SHIP_SHA }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            ALANA_BUILD_VERSION=${{ env.SHIP_SHA }}
+
+  # ── 2. Deploy to Helix (namespace alana) ───────────────────────────────────
+  # The Helix API is LAN-only, so the job runs on the self-hosted helix-deploy pool.
+  deploy:
+    name: Deploy to Helix (Kubernetes)
+    needs: build
+    if: needs.build.result == 'success' && needs.build.outputs.digest != ''
+    runs-on: helix-deploy
+    timeout-minutes: 30
+    environment: production
+    concurrency:
+      group: alana-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHIP_SHA }}
+          persist-credentials: false
+
+      # Pinned version. The runner's kubectl is used as-is.
+      - name: Install pinned kustomize
+        env:
+          KUSTOMIZE_VERSION: v5.4.3
+        run: |
+          set -eu
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$RUNNER_TEMP/kustomize.tar.gz" "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+          tar -xzf "$RUNNER_TEMP/kustomize.tar.gz" -C "$bin" kustomize
+          chmod +x "$bin/kustomize"
+          rm -f "$RUNNER_TEMP/kustomize.tar.gz"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      # The production KUBECONFIG (context alana, ServiceAccount deployer) lives only in this
+      # job's file, removed by the last step.
+      - name: Write the production KUBECONFIG
+        env:
+          KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG }}
+        run: |
+          set -eu
+          test -n "$KUBECONFIG_CONTENT" || { echo "::error::the production KUBECONFIG secret is empty"; exit 1; }
+          umask 077
+          printf '%s\n' "$KUBECONFIG_CONTENT" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+          KUBECONFIG="$RUNNER_TEMP/kubeconfig" kubectl config use-context alana
+
+      # Never replace a renderer that is on air. deploy/k8s/live_gate.py runs inside the running
+      # container and asks its own control API, with its own token; a live session defers the
+      # deploy, and an answer that cannot be read refuses it.
+      - name: Defer while Alana is live
+        id: gate
+        run: |
+          set -eu
+          fail() { echo "::error::$*"; exit 1; }
+          deployment=$(kubectl -n alana get deployment alana --ignore-not-found -o name) || fail "cannot read the alana Deployment; refusing to deploy"
+          if [ -z "$deployment" ]; then
+            echo "no alana Deployment yet: first deploy"
+            exit 0
+          fi
+          pods=$(kubectl -n alana get pods -l app=alana -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.containerStatuses[?(@.name=="alana")].state.running.startedAt}{"\n"}{end}') || fail "cannot list the alana pods; refusing to deploy"
+          checked=0
+          while read -r pod started; do
+            [ -n "$pod" ] && [ -n "${started:-}" ] || continue
+            answer=$(kubectl -n alana exec -i "$pod" -c alana -- python3 - < deploy/k8s/live_gate.py 2>/dev/null || true)
+            case "$answer" in
+              idle) echo "$pod is not on air" ;;
+              live:*) fail "deferred: Alana is live (${answer#live:} session on $pod); re-run after the broadcast" ;;
+              *) fail "could not read whether $pod is on air (${answer:-no answer}); refusing to replace it" ;;
+            esac
+            checked=$((checked + 1))
+          done <<EOF
+          $pods
+          EOF
+          [ "$checked" -gt 0 ] || echo "no running alana container: nothing is on air"
+
+      # Pin the image by digest: the Deployment runs exactly the image the build job pushed.
+      - name: Pin the helix overlay to the built image digest
+        working-directory: deploy/k8s/overlays/helix
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -eu
+          test -n "$DIGEST" || { echo "::error::the build produced no image digest"; exit 1; }
+          kustomize edit set image "ghcr.io/gaulatti/alana=${IMAGE}@${DIGEST}"
+
+      - name: Apply the helix overlay
+        run: kubectl apply -k deploy/k8s/overlays/helix
+
+      - name: Wait for the rollout
+        run: kubectl -n alana rollout status deployment/alana --timeout=900s
+
+      - name: Remove the KUBECONFIG file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kubeconfig"

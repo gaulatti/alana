@@ -1,0 +1,13 @@
+# Helix production overlay (alana#46-1). deploy.yml replaces newTag with the image digest
+# (kustomize edit set image) before kubectl apply -k. Never apply the committed tag.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: alana
+resources:
+  - ../../base
+patches:
+  - path: program.yaml
+images:
+  - name: ghcr.io/gaulatti/alana
+    newName: ghcr.io/gaulatti/alana
+    newTag: latest

@@ -1,0 +1,16 @@
+# /var/lib/alana: the lifecycle state (lifecycle.json restores the requested state after a
+# restart) and the bounded composed-program recordings. The Compose stack keeps the same
+# directory in the alana_state volume. RECORDING_QUOTA_BYTES in deployment.yaml stays below
+# this size so a recording fails closed before the volume fills.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: alana-state
+  labels:
+    app: alana
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 20Gi

@@ -1,0 +1,11 @@
+# Alana on Kubernetes (alana#46-1). Everything that is not Helix-specific lives here; the
+# program, its source page and its addresses on the Helix LAN live in overlays/helix.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: alana
+resources:
+  - externalsecret.yaml
+  - pvc.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
