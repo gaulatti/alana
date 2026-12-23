@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT))
 
 import condell_auth  # noqa: E402
 
-VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "condell-pat-vectors.json")
+VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "vectors" / "pat.json")
 
 
 class Clock:

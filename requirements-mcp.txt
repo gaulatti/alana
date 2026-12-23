@@ -1,3 +1,6 @@
+# Condell gRPC binding and stubs; CI's install step reads this file, so it covers them too.
+-r requirements-condell.txt
+
 # Official Model Context Protocol SDK for the /mcp endpoint (alana_mcp.py).
 # Pinned to the 1.x line, whose FastMCP stateless_http and json_response modes are documented
 # at https://py.sdk.modelcontextprotocol.io/ for this version. Upgrading requires re-checking those docs.

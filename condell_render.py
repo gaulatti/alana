@@ -11,6 +11,7 @@ import re
 import threading
 from datetime import datetime, timezone
 from typing import Callable, Mapping
+from urllib.parse import urlsplit
 
 from condell_auth import Authorizer, AuthorizerUnavailable
 
@@ -38,6 +39,19 @@ HTTP_STATUS = {
 def lifecycle_adapter_enabled(program_id: str | None) -> bool:
     """The legacy lifecycle routes exist only while PROGRAM_ID is configured."""
     return bool((program_id or "").strip())
+
+
+def print_audit(record: Mapping[str, object]) -> None:
+    """Rule 7 sink: one line per decision. Records never carry a token or a key."""
+    print("[condell] audit " + " ".join(f"{name}={value}" for name, value in record.items()), flush=True)
+
+
+def output_hosts_from_environ(environ: Mapping[str, str]) -> frozenset[str] | None:
+    """Rule 6: CONDELL_OUTPUT_HOSTS (comma list) restricts output hosts; unset allows any."""
+    value = environ.get("CONDELL_OUTPUT_HOSTS", "").strip()
+    if not value:
+        return None
+    return frozenset(host.strip().lower() for host in value.split(",") if host.strip())
 
 
 class CondellError(Exception):
@@ -159,26 +173,57 @@ class RenderEngine:
         clock: Callable[[], float],
         wall_clock: Callable[[], float] | None = None,
         blocked: Callable[[], bool] = lambda: False,
+        allowed_output_hosts: frozenset[str] | None = None,
+        audit: Callable[[Mapping[str, object]], None] | None = None,
     ):
         self.authorizer = authorizer
         self.launcher = launcher
         self.clock = clock
         self.wall_clock = wall_clock or clock
         self.blocked = blocked
+        self.allowed_output_hosts = allowed_output_hosts
+        self.audit = audit
         self.claim: Claim | None = None
         self.lock = threading.RLock()
 
+    def busy(self) -> bool:
+        """Whether a render is live (its lease has not expired)."""
+        with self.lock:
+            self.expire()
+            return self.claim is not None
+
     # -- authorization -------------------------------------------------
+    def _emit(self, **record: object) -> None:
+        if self.audit is not None:
+            self.audit(record)
+
     def _authorize(self, token: str, permission: str) -> str:
         try:
             decision = self.authorizer.authorize(token, permission)
         except AuthorizerUnavailable:
+            self._emit(event="authorize", permission=permission, principal="", reason="authorizer-unavailable")
             raise CondellError("authorizer-unavailable", "authorizer unavailable") from None
+        principal = decision.principal_id if decision.authenticated else ""
+        self._emit(
+            event="authorize",
+            permission=permission,
+            principal=principal,
+            reason="allowed" if decision.allowed else (decision.reason or "denied"),
+        )
         if not decision.authenticated:
             raise CondellError("unauthenticated", "invalid token")
         if not decision.allowed:
             raise CondellError("permission-denied", f"{permission} not granted")
         return decision.principal_id
+
+    def _check_output_hosts(self, order: dict[str, object]) -> None:
+        """Rule 6: an output outside the configured hosts is refused (PERMISSION_DENIED)."""
+        if self.allowed_output_hosts is None:
+            return
+        for target in order["outputs"]:  # type: ignore[attr-defined]
+            host = (urlsplit(target["url"]).hostname or "").lower()  # type: ignore[index]
+            if host not in self.allowed_output_hosts:
+                raise CondellError("permission-denied", "output host is not allowed")
 
     def _may_take_over(self, token: str) -> bool:
         try:
@@ -216,9 +261,14 @@ class RenderEngine:
             "sourceKinds": ["web"],
         }
 
-    def apply(self, token: str, stream_id: str, body: object) -> dict[str, object]:
+    def apply(
+        self, token: str, stream_id: str, body: object, *, keys_over_tls: bool = True
+    ) -> dict[str, object]:
         principal = self._authorize(token, APPLY)
         order = validate_order(stream_id, body)
+        if not keys_over_tls and any(t["key"] for t in order["outputs"]):  # type: ignore[attr-defined]
+            raise CondellError("invalid-argument", "keys are accepted only over TLS")
+        self._check_output_hosts(order)
         with self.lock:
             self.expire()
             claim = self.claim
@@ -230,6 +280,7 @@ class RenderEngine:
                 if claim.principal != principal:
                     if not self._may_take_over(token):
                         raise CondellError("stream-claimed", "stream is held by another principal")
+                    self._emit(event="takeover", permission=TAKEOVER, principal=principal, stream=stream_id)
                 else:
                     held = int(claim.order["generation"])  # type: ignore[call-overload]
                     if order["generation"] < held:  # type: ignore[operator]

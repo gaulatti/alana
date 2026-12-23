@@ -89,7 +89,9 @@ rg -Fqx 'set +e' startup.sh
 rg -q '/tmp/rtmp-\*\.pid' healthcheck.sh
 rg -q 'actual_state.*running' healthcheck.sh
 rg -Fq 'ENTRYPOINT ["/usr/local/bin/control-server.py"]' Dockerfile
-rg -Fq 'COPY startup.sh validate-config.sh healthcheck.sh control-server.py condell_auth.py condell_render.py alana_metrics.py audio_chain.py metrics-event.py recording.py /usr/local/bin/' Dockerfile
+rg -Fq 'COPY startup.sh validate-config.sh healthcheck.sh control-server.py condell_auth.py condell_grpc.py condell_render.py alana_metrics.py audio_chain.py metrics-event.py recording.py /usr/local/bin/' Dockerfile
+rg -Fq 'COPY proto_gen /usr/local/bin/proto_gen' Dockerfile
+rg -Fq 'EXPOSE 8080 9222 50051' Dockerfile
 rg -q 'alana_state:/var/lib/alana' docker-compose.yml
 rg -q 'METRICS_PATH = "/metrics"' control-server.py
 rg -q 'RECORDING_PATH = .*recording' control-server.py

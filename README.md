@@ -761,6 +761,16 @@ Order body: `{"generation": N, "leaseSeconds": 30..3600, "render": {"source": {"
 
 Errors: 401 unauthenticated, 403 permission-denied, 409 `stream-claimed` / `stale-generation` / `generation-conflict`, 429 `capacity` (a second stream while one is live), 400 invalid order, 503 `authorizer-unavailable`. The first accepted principal (the `principal_id` from `Authorize`) holds the stream until its lease expires or it stops it; the same holder re-sending a higher generation replaces the order. Holder, lease and fencing are in memory only.
 
-Only the fake Authorizer exists today: without a configured Authorizer every action fails closed (503). The gRPC `StreamControl` binding and the Pompeii `Authorize` adapter are an owner decision, not part of this change. Unit tests use the vendored vectors in `test/fixtures/condell-pat-vectors.json`.
+The same engine is served over gRPC `condell.v1.StreamControl` on `CONDELL_GRPC_ADDRESS` (default `0.0.0.0:50051`, exposed by the image). Every RPC reads `authorization: Bearer <token>`, and the error reasons follow the pinned table (`google.rpc.ErrorInfo.reason`). Stubs are committed in `proto_gen/`, generated from the vendored `proto/` with the pins in `requirements-condell.txt`.
+
+| Variable | Effect |
+|---|---|
+| `CONDELL_AUTHORIZER_URL` | Pompeii's `Authorize` (or any compatible Authorizer) as a gRPC `host:port`; `https://` for TLS. Unset: every action fails closed (`UNAVAILABLE`). Decisions are cached for at most 30 s. |
+| `CONDELL_GRPC_TLS_CERT`, `CONDELL_GRPC_TLS_KEY` | TLS for the gRPC listener, both or neither. Raw target keys are accepted only over TLS. |
+| `CONDELL_OUTPUT_HOSTS` | Optional comma list of output hosts (rule 6). An output outside it is refused with `PERMISSION_DENIED`. |
+
+Every decision is written as a `[condell] audit` line with the principal, permission, stream, generation and reason; no token or key is logged. A live render holds the encoder: lifecycle start is refused with 409 `render-live` until its lease ends.
+
+Owner step after landing: verify the vendored `Authorize` field numbers against Pompeii's backend proto. Unit tests use the vendored `test/fixtures/vectors/pat.json`; the container run is a promotion check (`test/integration/condell_container.sh`).
 
 The `/v1/programs/{id}/lifecycle…` routes remain only while `PROGRAM_ID` is set; with it unset they return 404. The conformance kit and live RTMP/ffprobe checks are promotion checks and are not run by CI.

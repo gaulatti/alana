@@ -6,6 +6,7 @@ clock and Authorizer."""
 import io
 import json
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -20,7 +21,7 @@ import condell_auth  # noqa: E402
 import condell_render  # noqa: E402
 
 control = fixtures.control
-VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "condell-pat-vectors.json")
+VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "vectors" / "pat.json")
 KEY = "pat-secret-route-KEY"
 
 
@@ -104,6 +105,44 @@ class LifecycleGateTests(unittest.TestCase):
                 mock.patch.object(control, "read_text", return_value="secret"):
             self.assertEqual(self.send("/v1/programs//lifecycle"), 404)
             self.assertEqual(self.send("/v1/programs/test-program/lifecycle"), 404)
+
+
+class RenderGateTests(unittest.TestCase):
+    """Lifecycle start is refused while a render order holds the encoder (one pipeline at a time)."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.events = []
+        self.manager = control.LifecycleManager(
+            control.StateStore(root),
+            fixtures.FakePipeline(self.events),
+            fixtures.FakeCroccante(self.events),
+            sleep=lambda _: None,
+            ready_timeout=1,
+            start_monitor=False,
+            live_profile=fixtures.LIVE_PROFILE,
+        )
+        self.manager.state["pendingFiller"] = fixtures.ready_filler()
+        self.manager._save()
+        metrics = mock.patch.object(control, "METRICS", mock.Mock())
+        metrics.start()
+        self.addCleanup(metrics.stop)
+
+    def test_start_is_refused_while_a_render_is_live(self):
+        self.manager.render_active = lambda: True
+        selection = json.loads(json.dumps(fixtures.TEST_DESTINATION_SELECTION))
+        status, payload = self.manager.command("start", "live-1", 1, selection)
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["commandResult"]["result"], "render-live")
+        self.assertEqual(self.events, [])
+
+    def test_start_is_not_refused_as_render_live_when_no_render_is_live(self):
+        self.manager.render_active = lambda: False
+        selection = json.loads(json.dumps(fixtures.TEST_DESTINATION_SELECTION))
+        _, payload = self.manager.command("start", "live-2", 1, selection)
+        self.assertNotEqual(payload["commandResult"]["result"], "render-live")
 
 
 if __name__ == "__main__":

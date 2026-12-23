@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 import condell_auth  # noqa: E402
 import condell_render as cr  # noqa: E402
 
-VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "condell-pat-vectors.json")
+VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "vectors" / "pat.json")
 CTRL, OTHER, OP, OBS = "fixture-pat-controller", "fixture-pat-other", "fixture-pat-operator", "fixture-pat-publish"
 KEY_A, KEY_B = "pat-secret-croccante-KEY", "pat-secret-copacabana-KEY"
 

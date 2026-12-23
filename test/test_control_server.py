@@ -916,11 +916,13 @@ class MainWiringTests(unittest.TestCase):
                 mock.patch.object(control, "RecordingController") as recorder_class, \
                 mock.patch.object(control, "build_mcp_endpoint"), \
                 mock.patch.object(control, "ThreadingHTTPServer", return_value=server), \
+                mock.patch.object(control.condell_grpc, "serve") as grpc_serve, \
                 mock.patch.object(control.signal, "signal"):
             control.main()
             wired = control.TAPE
             self.assertIs(manager_class.return_value.tape_active.__self__, wired)
             self.assertFalse(wired.is_active())
+        grpc_serve.return_value.stop.assert_called_once_with(5)
         recorder_class.return_value.close.assert_called_once()
         server.server_close.assert_called_once()
 

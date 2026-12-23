@@ -1,0 +1,5 @@
+# Generated gRPC stubs are not measured: they are produced by grpc_tools.protoc from
+# proto/ (see requirements-condell.txt), not written by hand.
+[run]
+omit =
+    proto_gen/*

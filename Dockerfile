@@ -24,6 +24,7 @@ RUN architecture="$(dpkg --print-architecture)" \
     pulseaudio \
     pulseaudio-utils \
     python3 \
+    python3-pip \
     ffmpeg \
     vainfo \
     libva2 \
@@ -77,12 +78,18 @@ RUN architecture="$(dpkg --print-architecture)" \
     && chmod +x /usr/local/bin/lk \
     && rm -f "/tmp/${archive}" /tmp/livekit-checksums.txt
 
-# Add runtime scripts
-COPY startup.sh validate-config.sh healthcheck.sh control-server.py condell_auth.py condell_render.py alana_metrics.py audio_chain.py metrics-event.py recording.py /usr/local/bin/
-RUN chmod +x /usr/local/bin/startup.sh /usr/local/bin/validate-config.sh /usr/local/bin/healthcheck.sh /usr/local/bin/control-server.py /usr/local/bin/metrics-event.py /usr/local/bin/recording.py /usr/local/bin/audio_chain.py /usr/local/bin/condell_auth.py /usr/local/bin/condell_render.py
+# condell v1 gRPC binding: the pinned runtime set (requirements-condell.txt). The stubs are committed in proto_gen/.
+COPY requirements-condell.txt /tmp/requirements-condell.txt
+RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --break-system-packages -r /tmp/requirements-condell.txt \
+    && rm -f /tmp/requirements-condell.txt
 
-# Expose Chrome DevTools remote debugging port
-EXPOSE 8080 9222
+# Add runtime scripts
+COPY startup.sh validate-config.sh healthcheck.sh control-server.py condell_auth.py condell_grpc.py condell_render.py alana_metrics.py audio_chain.py metrics-event.py recording.py /usr/local/bin/
+COPY proto_gen /usr/local/bin/proto_gen
+RUN chmod +x /usr/local/bin/startup.sh /usr/local/bin/validate-config.sh /usr/local/bin/healthcheck.sh /usr/local/bin/control-server.py /usr/local/bin/metrics-event.py /usr/local/bin/recording.py /usr/local/bin/audio_chain.py /usr/local/bin/condell_auth.py /usr/local/bin/condell_render.py /usr/local/bin/condell_grpc.py
+
+# Expose Chrome DevTools remote debugging port and the condell gRPC StreamControl port
+EXPOSE 8080 9222 50051
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=45s --retries=3 CMD ["/usr/local/bin/healthcheck.sh"]
 
