@@ -2,7 +2,7 @@
 
 The principal is the ``principal_id`` of the decision (an opaque PAT has no issuer
 claims). Decisions are cached for at most 30 seconds, keyed by token hash and
-permission. This module performs no I/O: the Authorizer and the clock are injected.
+permission. The Authorizer, its gRPC channel factories and the clock are injected.
 """
 
 from __future__ import annotations
@@ -13,7 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
+import grpc
+
+from condell_proto import authorization_pb2, authorization_pb2_grpc
+
 DECISION_TTL_SECONDS = 30.0
+AUTHORIZE_TIMEOUT_SECONDS = 2.0
 
 
 class AuthorizerUnavailable(Exception):
@@ -86,6 +91,57 @@ class CachedAuthorizer:
         decision = self.source.authorize(token, permission)
         self.cache[key] = (now, decision)
         return decision
+
+
+class GrpcAuthorizer:
+    """Any Authorizer serving pompeii.authorization.v1.AuthorizationService/Authorize.
+
+    A transport failure is AuthorizerUnavailable, so new actions fail closed.
+    """
+
+    def __init__(self, stub: object, team_id: str = "", timeout: float = AUTHORIZE_TIMEOUT_SECONDS):
+        self.stub = stub
+        self.team_id = team_id
+        self.timeout = timeout
+
+    def authorize(self, token: str, permission: str) -> Decision:
+        request = authorization_pb2.AuthorizeRequest(
+            bearer_token=token, permission=permission, team_id=self.team_id
+        )
+        try:
+            response = self.stub.Authorize(request, timeout=self.timeout)  # type: ignore[attr-defined]
+        except grpc.RpcError:
+            raise AuthorizerUnavailable("authorizer-unavailable") from None
+        return Decision(
+            bool(response.authenticated),
+            bool(response.allowed),
+            str(response.reason),
+            str(response.principal_id),
+        )
+
+
+def build_authorizer(
+    url: str,
+    clock: Callable[[], float],
+    team_id: str = "",
+    insecure_channel: Callable[[str], object] = grpc.insecure_channel,
+    secure_channel: Callable[[str, object], object] = grpc.secure_channel,
+    credentials: Callable[[], object] = grpc.ssl_channel_credentials,
+) -> CachedAuthorizer:
+    """The cached Authorizer at CONDELL_AUTHORIZER_URL.
+
+    ``grpcs://host:port`` uses TLS; ``grpc://host:port`` or a bare ``host:port`` does not.
+    Without a URL every action fails closed (UNAVAILABLE).
+    """
+    url = (url or "").strip()
+    if not url:
+        return CachedAuthorizer(UnavailableAuthorizer(), clock)
+    if url.startswith("grpcs://"):
+        channel = secure_channel(url[len("grpcs://") :], credentials())
+    else:
+        channel = insecure_channel(url[len("grpc://") :] if url.startswith("grpc://") else url)
+    stub = authorization_pb2_grpc.AuthorizationServiceStub(channel)
+    return CachedAuthorizer(GrpcAuthorizer(stub, team_id), clock)
 
 
 def bearer_token(header: str) -> str:

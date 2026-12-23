@@ -10,7 +10,8 @@ from __future__ import annotations
 import re
 import threading
 from datetime import datetime, timezone
-from typing import Callable, Mapping
+from typing import Callable, Iterable, Mapping
+from urllib.parse import urlsplit
 
 from condell_auth import Authorizer, AuthorizerUnavailable
 
@@ -32,6 +33,7 @@ HTTP_STATUS = {
     "capacity": 429,
     "invalid-argument": 400,
     "authorizer-unavailable": 503,
+    "not-found": 404,
 }
 
 
@@ -46,9 +48,6 @@ class CondellError(Exception):
         self.reason = reason
         self.status = HTTP_STATUS[reason]
         self.message = message or reason
-
-    def body(self) -> dict[str, str]:
-        return {"error": self.message, "reason": self.reason}
 
 
 class Handle:
@@ -133,6 +132,7 @@ def launcher_environment(order: Mapping[str, object]) -> dict[str, str]:
     return {
         "CHANNEL_BROWSER_URL": str(spec["url"]),  # type: ignore[index]
         "RESOLUTION": f"{spec['width']}x{spec['height']}",  # type: ignore[index]
+        "WINDOW_SIZE": f"{spec['width']}x{spec['height']}",  # type: ignore[index]
         "FPS": str(spec["fps"]),  # type: ignore[index]
         "VIDEO_BITRATE": f"{video}k",
         "VIDEO_MAXRATE": f"{video}k",
@@ -140,6 +140,21 @@ def launcher_environment(order: Mapping[str, object]) -> dict[str, str]:
         "AUDIO_BITRATE": f"{spec['audioKbps']}k",  # type: ignore[index]
         "RTMP_OUTPUTS": ",".join(f"{t['url']}/{t['key']}" for t in order["outputs"]),  # type: ignore[attr-defined]
     }
+
+
+def output_hosts(value: str | None) -> frozenset[str] | None:
+    """Rule 6 configuration: comma-separated allowed output hosts; unset or empty means no restriction."""
+    hosts = frozenset(h.strip().lower() for h in (value or "").split(",") if h.strip())
+    return hosts or None
+
+
+def audit_line(principal: str, permission: str, stream_id: str, generation: object, reason: str) -> None:
+    """Rule 7: one line per decision, never a token or key."""
+    print(
+        f"[condell] event=decision principal={principal or '-'} permission={permission} "
+        f"stream={stream_id or '-'} generation={generation if generation is not None else '-'} reason={reason}",
+        flush=True,
+    )
 
 
 class Claim:
@@ -159,14 +174,19 @@ class RenderEngine:
         clock: Callable[[], float],
         wall_clock: Callable[[], float] | None = None,
         blocked: Callable[[], bool] = lambda: False,
+        allowed_hosts: Iterable[str] | None = None,
+        audit: Callable[[str, str, str, object, str], None] = audit_line,
     ):
         self.authorizer = authorizer
         self.launcher = launcher
         self.clock = clock
         self.wall_clock = wall_clock or clock
         self.blocked = blocked
+        self.allowed_hosts = None if allowed_hosts is None else frozenset(allowed_hosts)
+        self.audit = audit
         self.claim: Claim | None = None
         self.lock = threading.RLock()
+        self.local = threading.local()
 
     # -- authorization -------------------------------------------------
     def _authorize(self, token: str, permission: str) -> str:
@@ -174,8 +194,10 @@ class RenderEngine:
             decision = self.authorizer.authorize(token, permission)
         except AuthorizerUnavailable:
             raise CondellError("authorizer-unavailable", "authorizer unavailable") from None
-        if not decision.authenticated:
+        if not decision.authenticated or not decision.principal_id:
+            # No principal means no holder identity: refused, never shared as "".
             raise CondellError("unauthenticated", "invalid token")
+        self.local.principal = decision.principal_id
         if not decision.allowed:
             raise CondellError("permission-denied", f"{permission} not granted")
         return decision.principal_id
@@ -183,11 +205,40 @@ class RenderEngine:
     def _may_take_over(self, token: str) -> bool:
         try:
             self._authorize(token, TAKEOVER)
-            return True
         except CondellError as error:
             if error.reason == "authorizer-unavailable":
                 raise
             return False
+        self.local.takeover = True
+        return True
+
+    def _audited(self, permission: str, stream_id: str, generation: object, action: Callable[[], object]):
+        """Run one contract action and write its audit line (rule 7), accepted or refused."""
+        self.local.principal, self.local.takeover = "", False
+        try:
+            result = action()
+        except CondellError as error:
+            self.audit(self.local.principal, permission, stream_id, generation, error.reason)
+            raise
+        self.audit(
+            self.local.principal, permission, stream_id, generation,
+            "takeover" if self.local.takeover else "accepted",
+        )
+        return result
+
+    def _guard_outputs(self, order: Mapping[str, object]) -> None:
+        """Rule 6: an output host outside the configured allowlist is refused."""
+        if self.allowed_hosts is None:
+            return
+        for target in order["outputs"]:  # type: ignore[attr-defined]
+            if (urlsplit(target["url"]).hostname or "") not in self.allowed_hosts:
+                raise CondellError("permission-denied", "output host is not allowed")
+
+    def live(self) -> bool:
+        """Whether a render order holds the runtime (the lifecycle start refuses it then)."""
+        with self.lock:
+            self.expire()
+            return self.claim is not None
 
     # -- lease ---------------------------------------------------------
     def expire(self) -> None:
@@ -216,9 +267,19 @@ class RenderEngine:
             "sourceKinds": ["web"],
         }
 
-    def apply(self, token: str, stream_id: str, body: object) -> dict[str, object]:
+    def apply(self, token: str, stream_id: str, body: object, keys_allowed: bool = True) -> dict[str, object]:
+        generation = body.get("generation") if isinstance(body, dict) else None
+        return self._audited(
+            APPLY, stream_id, generation, lambda: self._apply(token, stream_id, body, keys_allowed)
+        )
+
+    def _apply(self, token: str, stream_id: str, body: object, keys_allowed: bool) -> dict[str, object]:
         principal = self._authorize(token, APPLY)
         order = validate_order(stream_id, body)
+        if not keys_allowed:
+            # Every accepted output carries a key (keyRef is refused), and a key needs TLS.
+            raise CondellError("invalid-argument", "a target key needs a TLS listener")
+        self._guard_outputs(order)
         with self.lock:
             self.expire()
             claim = self.claim
@@ -258,11 +319,18 @@ class RenderEngine:
             return claim
 
     def get(self, token: str, stream_id: str) -> dict[str, object] | None:
+        return self._audited(READ, stream_id, None, lambda: self._get(token, stream_id))
+
+    def _get(self, token: str, stream_id: str) -> dict[str, object] | None:
         with self.lock:
             claim = self._visible(token, stream_id, READ)
             return None if claim is None else self._status(claim)
 
     def list(self, token: str, all_holders: bool = False) -> dict[str, object]:
+        permission = ADMIN if all_holders else READ
+        return self._audited(permission, "", None, lambda: self._list(token, all_holders))
+
+    def _list(self, token: str, all_holders: bool) -> dict[str, object]:
         principal = self._authorize(token, READ)
         if all_holders:
             self._authorize(token, ADMIN)
@@ -273,6 +341,9 @@ class RenderEngine:
             return {"streams": [self._status(claim)] if visible and claim else []}
 
     def stop(self, token: str, stream_id: str, generation: object) -> dict[str, object]:
+        return self._audited(STOP, stream_id, generation, lambda: self._stop(token, stream_id, generation))
+
+    def _stop(self, token: str, stream_id: str, generation: object) -> dict[str, object]:
         self._authorize(token, STOP)
         generation = _integer(generation, "generation", 1, 2**62)
         with self.lock:

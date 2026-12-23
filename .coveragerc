@@ -1,0 +1,4 @@
+[run]
+# Generated gRPC and protobuf stubs (grpc_tools.protoc output) are not measured.
+omit =
+    proto_gen/*

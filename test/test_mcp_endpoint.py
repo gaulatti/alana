@@ -398,6 +398,7 @@ class ControlWiringTests(unittest.TestCase):
                 mock.patch.object(control, "LifecycleManager"), \
                 mock.patch.object(control, "RecordingController"), \
                 mock.patch.object(control, "ThreadingHTTPServer", return_value=server), \
+                mock.patch.object(control, "start_condell_server"), \
                 mock.patch.object(control.signal, "signal"), \
                 contextlib.redirect_stdout(io.StringIO()):
             control.main()

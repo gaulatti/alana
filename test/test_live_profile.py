@@ -560,6 +560,7 @@ class MainWiringTests(unittest.TestCase):
             patch.object(control.StateStore.__init__, "__defaults__", (root,)),
             patch.object(control.subprocess, "run", lambda command, check: validations.append((tuple(command), check))),
             patch.object(control, "ThreadingHTTPServer", Server),
+            patch.object(control, "start_condell_server"),
             patch.object(control.signal, "signal", lambda *_: None),
             redirect_stdout(StringIO()) as output,
         ):

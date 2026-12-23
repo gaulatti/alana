@@ -763,6 +763,15 @@ class TapeTests(unittest.TestCase):
         self.assertEqual(payload["commandResult"]["result"], "tape-active")
         self.assertEqual(self.events, [])
 
+    def test_live_start_is_refused_while_a_render_order_holds_the_runtime(self):
+        self.manager.render_active = lambda: True
+        status, payload = self.manager.command(
+            "start", "live-1", 1, json.loads(json.dumps(TEST_DESTINATION_SELECTION))
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["commandResult"]["result"], "render-active")
+        self.assertEqual(self.events, [])
+
     def test_stop_finalizes_then_tears_the_pipeline_down(self):
         self.tape.command("start", "tape-1")
         status, payload = self.tape.command("stop", "tape-stop-1")
@@ -916,8 +925,12 @@ class MainWiringTests(unittest.TestCase):
                 mock.patch.object(control, "RecordingController") as recorder_class, \
                 mock.patch.object(control, "build_mcp_endpoint"), \
                 mock.patch.object(control, "ThreadingHTTPServer", return_value=server), \
+                mock.patch.object(control, "start_condell_server") as condell_server, \
                 mock.patch.object(control.signal, "signal"):
             control.main()
+            condell_server.assert_called_once_with(control.RENDER)
+            self.assertEqual(manager_class.return_value.render_active, control.RENDER.live)
+            condell_server.return_value.stop.assert_called_once()
             wired = control.TAPE
             self.assertIs(manager_class.return_value.tape_active.__self__, wired)
             self.assertFalse(wired.is_active())
@@ -969,6 +982,7 @@ class ImageLayoutTests(unittest.TestCase):
                 mock.patch.object(control, "LifecycleManager"), \
                 mock.patch.object(control, "RecordingController"), \
                 mock.patch.object(control, "ThreadingHTTPServer", return_value=server), \
+                mock.patch.object(control, "start_condell_server"), \
                 mock.patch.object(control.signal, "signal"), \
                 redirect_stdout(output):
             control.main()

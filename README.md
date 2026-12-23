@@ -748,19 +748,31 @@ from an identity other than `github-actions[bot]`) for automatic repairs.
 
 ## Condell render role (stateless mode)
 
-The runtime can start with none of `PROGRAM_ID`, `CHANNEL_BROWSER_URL`, `RTMP_OUTPUTS` or `YOUTUBE_*`. It then idles and serves the condell v1 render role over HTTP/JSON on the control listener (`maxStreams: 1`, source kind `web`). The order is the only source of the page URL, resolution, fps, bitrates and targets.
+The runtime can start with none of `PROGRAM_ID`, `CHANNEL_BROWSER_URL`, `RTMP_OUTPUTS` or `YOUTUBE_*`. It then idles (no browser, no encoder) and serves the condell v1 render role as the gRPC service `condell.v1.StreamControl` (gaulatti/condell#1): `roles: [RENDER]`, `max_streams: 1`, source kind `web`, output schemes `rtmp` and `rtmps`. The order is the only source of the page URL, resolution, fps, bitrates and targets; it maps to the `startup.sh` environment (`CHANNEL_BROWSER_URL`, `RESOLUTION`, `WINDOW_SIZE`, `FPS`, `VIDEO_BITRATE`, `VIDEO_MAXRATE`, `VIDEO_BUFSIZE` = 2x, `AUDIO_BITRATE`, `RTMP_OUTPUTS`), and `startup.sh` runs only while an order is held.
 
-| Route | Action | Permission |
+| RPC | Action | Permission |
 |---|---|---|
-| `GET /condell/v1/capabilities` | capabilities (no auth) | none |
-| `PUT /condell/v1/streams/{id}` | apply or renew an order | `condell:stream:apply` |
-| `GET /condell/v1/streams/{id}`, `GET /condell/v1/streams` | status | `condell:stream:read` |
-| `DELETE /condell/v1/streams/{id}?generation=N` | stop | `condell:stream:stop` |
+| `Capabilities` | capabilities (no auth) | none |
+| `Apply` | apply, renew or replace an order | `condell:stream:apply` |
+| `Get`, `List` | status of the caller's stream | `condell:stream:read` (`List{all_holders}`: `condell:stream:admin`) |
+| `Stop` | stop | `condell:stream:stop` |
 
-Order body: `{"generation": N, "leaseSeconds": 30..3600, "render": {"source": {"kind": "web", "url": ...}, "width", "height", "fps", "videoKbps", "audioKbps"}, "outputs": [{"id", "url", "key"}]}`. Targets are `rtmp(s)://` URLs without a key plus the key (a PAT narrowed to `condell:stream:publish`); `keyRef` is not supported. Each target has its own supervised copy, so one failing target does not stop the others; status reports `lastError` such as `exited code=1`, never a key.
+The token travels as gRPC metadata `authorization: Bearer <token>`. Errors use the pinned table, with `google.rpc.ErrorInfo` (domain `condell`) carrying the reason: `UNAUTHENTICATED`, `PERMISSION_DENIED`, `FAILED_PRECONDITION` `stream-claimed` / `stale-generation` / `generation-conflict`, `RESOURCE_EXHAUSTED` `capacity` (a second stream while one is live, or while the lifecycle pipeline runs), `INVALID_ARGUMENT`, `UNAVAILABLE` `authorizer-unavailable`; `Get` of an unknown stream is `NOT_FOUND`.
 
-Errors: 401 unauthenticated, 403 permission-denied, 409 `stream-claimed` / `stale-generation` / `generation-conflict`, 429 `capacity` (a second stream while one is live), 400 invalid order, 503 `authorizer-unavailable`. The first accepted principal (the `principal_id` from `Authorize`) holds the stream until its lease expires or it stops it; the same holder re-sending a higher generation replaces the order. Holder, lease and fencing are in memory only.
+Targets are `rtmp(s)://` URLs without a key, plus `key` (a PAT narrowed to `condell:stream:publish`). A `key` is accepted only on a TLS listener; `key_ref` is not supported. Each target has its own supervised copy, so one failing target does not stop the others; `TargetStatus.last_error` is an exit classification such as `exited code=1`, never a URL or key.
 
-Only the fake Authorizer exists today: without a configured Authorizer every action fails closed (503). The gRPC `StreamControl` binding and the Pompeii `Authorize` adapter are an owner decision, not part of this change. Unit tests use the vendored vectors in `test/fixtures/condell-pat-vectors.json`.
+Trust (rules 1, 2, 3, 6 and 7 of the contract): every RPC but `Capabilities` calls the Authorizer's `Authorize` with one permission; decisions are cached for at most 30 s keyed by the token's SHA-256 and the permission, failures are never cached, and an unreachable Authorizer fails closed (`UNAVAILABLE`) while a live render keeps running. The `principal_id` of the decision is the holder until the lease expires or `Stop`; another principal gets `stream-claimed` unless `condell:stream:takeover` allows it (logged as a takeover). A lower generation is `stale-generation`, the same generation with a different order is `generation-conflict`, and a higher generation from the holder replaces the render. Holder, lease and fencing are in memory only. Every decision is logged as `[condell] event=decision principal=… permission=… stream=… generation=… reason=…`, never with a token or key.
 
-The `/v1/programs/{id}/lifecycle…` routes remain only while `PROGRAM_ID` is set; with it unset they return 404. The conformance kit and live RTMP/ffprobe checks are promotion checks and are not run by CI.
+| Setting | Default | Meaning |
+|---|---|---|
+| `CONDELL_GRPC_ADDRESS` | `0.0.0.0:50051` | StreamControl listener |
+| `CONDELL_TLS_CERT`, `CONDELL_TLS_KEY` | unset | PEM files; both set means TLS, which `key` targets require |
+| `CONDELL_AUTHORIZER_URL` | unset | Authorizer (`host:port` or `grpc://` plaintext, `grpcs://` TLS); unset fails every action closed |
+| `CONDELL_TEAM_ID` | unset | `team_id` sent with `Authorize` |
+| `CONDELL_OUTPUT_HOST_ALLOWLIST` | unset | comma-separated output hosts (rule 6); unset means no restriction |
+
+The contract is vendored in `proto/` and the stubs committed in `proto_gen/` (grpcio-tools 1.80.0; `.coveragerc` omits them from coverage). Regenerate with `python3 -m grpc_tools.protoc -I proto --python_out=proto_gen --grpc_python_out=proto_gen proto/condell/v1/control.proto proto/pompeii/authorization/v1/authorization.proto`. Dependencies are in `requirements-condell.txt` (included by `requirements-mcp.txt`). The `Authorize` field numbers in `proto/pompeii/authorization/v1/authorization.proto` are not yet checked against Pompeii's proto: an owner step before production use, as is registering the six `condell:stream:*` permissions in Pompeii.
+
+The `/v1/programs/{id}/lifecycle…` routes remain only while `PROGRAM_ID` is set; with it unset they return 404. A lifecycle start returns 409 `render-active` while a render order holds the runtime. No HTTP condell route exists.
+
+Unit tests drive the servicer in process with a fake context and a fake Authorizer loaded from `test/fixtures/vectors/pat.json` (vendored verbatim from condell `vectors/pat.json`); `test/test_condell_conformance.py` holds the anti-seizure cases. Promotion checks, never run by CI or a deploy workflow: `python3 test/integration/condell_render_live.py` (ffprobe of the ordered profile, Croccante and Copacabana stand-ins, one failing target) and `bash test/integration/condell_container.sh` (the built container idling without `PROGRAM_ID`, and the anti-seizure cases inside it).

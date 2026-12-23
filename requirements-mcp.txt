@@ -2,3 +2,6 @@
 # Pinned to the 1.x line, whose FastMCP stateless_http and json_response modes are documented
 # at https://py.sdk.modelcontextprotocol.io/ for this version. Upgrading requires re-checking those docs.
 mcp==1.30.0
+
+# condell v1 render role dependencies (gRPC StreamControl, Authorize client).
+-r requirements-condell.txt

@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest import mock
 
 import test_control_server as fixtures
-from test_control_server_paths import FakeSocket
 
 control = fixtures.control
 ENV = {"RTMP_OUTPUTS": "rtmp://a/x/k1,rtmp://b/y/k2"}
@@ -116,24 +115,42 @@ class EngineWiringTests(unittest.TestCase):
         engine.expire.assert_called_once_with()
 
 
-class RouteEdgeTests(unittest.TestCase):
-    def send(self, request):
-        sock = FakeSocket(request)
+class CondellServerWiringTests(unittest.TestCase):
+    """The gRPC listener and Authorizer wiring; the server factory and channel are mocked."""
+
+    def test_authorizer_url_and_output_allowlist_come_from_the_environment(self):
+        with mock.patch.object(control, "CONDELL_AUTHORIZER_URL", "authorizer.test:50052"), \
+                mock.patch.object(control, "CONDELL_TEAM_ID", "team-1"), \
+                mock.patch.object(control, "CONDELL_OUTPUT_HOST_ALLOWLIST", "Croccante.test, copacabana.test"), \
+                mock.patch.object(control.condell_auth, "build_authorizer") as build:
+            engine = control.build_render_engine()
+        self.assertEqual(build.call_args.args[0], "authorizer.test:50052")
+        self.assertEqual(build.call_args.args[2], "team-1")
+        self.assertIs(engine.authorizer, build.return_value)
+        self.assertEqual(engine.allowed_hosts, {"croccante.test", "copacabana.test"})
+
+    def test_plaintext_listener_refuses_keys(self):
         engine = mock.Mock()
-        engine.capabilities.return_value = {}
-        with redirect_stdout(io.StringIO()), mock.patch.object(control, "RENDER", engine):
-            control.Handler(sock, ("127.0.0.1", 40000), mock.Mock())
-        return int(bytes(sock.sent).split(b" ")[1])
+        with mock.patch.object(control, "CONDELL_TLS_CERT", ""), \
+                mock.patch.object(control, "CONDELL_TLS_KEY", ""), \
+                mock.patch.object(control.condell_grpc, "build_server") as build, \
+                redirect_stdout(io.StringIO()) as output:
+            server = control.start_condell_server(engine)
+        servicer, address, cert, key = build.call_args.args
+        self.assertIs(server, build.return_value)
+        self.assertIs(servicer.engine, engine)
+        self.assertFalse(servicer.keys_over_tls)
+        self.assertEqual((address, cert, key), (control.CONDELL_GRPC_ADDRESS, "", ""))
+        self.assertIn("tls=0", output.getvalue())
 
-    def test_invalid_content_length_is_treated_as_empty(self):
-        self.assertEqual(self.send(b"GET /condell/v1/capabilities HTTP/1.0\r\nContent-Length: x\r\n\r\n"), 200)
-
-    def test_oversized_body_is_discarded(self):
-        request = b"GET /condell/v1/capabilities HTTP/1.0\r\nContent-Length: 70000\r\n\r\n"
-        self.assertEqual(self.send(request), 200)
-
-    def test_unmatched_method_is_404(self):
-        self.assertEqual(self.send(b"GET /condell/v1/other HTTP/1.0\r\n\r\n"), 404)
+    def test_tls_listener_accepts_keys(self):
+        with mock.patch.object(control, "CONDELL_TLS_CERT", "/run/secrets/cert"), \
+                mock.patch.object(control, "CONDELL_TLS_KEY", "/run/secrets/key"), \
+                mock.patch.object(control.condell_grpc, "build_server") as build, \
+                redirect_stdout(io.StringIO()):
+            control.start_condell_server(mock.Mock())
+        self.assertTrue(build.call_args.args[0].keys_over_tls)
+        self.assertEqual(build.call_args.args[2:], ("/run/secrets/cert", "/run/secrets/key"))
 
 
 if __name__ == "__main__":

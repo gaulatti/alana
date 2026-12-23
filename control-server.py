@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 
 import audio_chain
 import condell_auth
+import condell_grpc
 import condell_render
 from alana_metrics import Metrics
 from recording import RecordingController
@@ -36,6 +37,13 @@ CONTROL_BIND = os.environ.get("ALANA_CONTROL_BIND", "0.0.0.0")
 CONTROL_PORT = int(os.environ.get("ALANA_CONTROL_PORT", "8080"))
 PIPELINE_READY_TIMEOUT = int(os.environ.get("PIPELINE_READY_TIMEOUT", "90"))
 CONTROL_RETRY_SECONDS = int(os.environ.get("CONTROL_RETRY_SECONDS", "5"))
+# condell v1 render role (gRPC StreamControl); see condell_grpc.py.
+CONDELL_GRPC_ADDRESS = os.environ.get("CONDELL_GRPC_ADDRESS", "0.0.0.0:50051")
+CONDELL_TLS_CERT = os.environ.get("CONDELL_TLS_CERT", "")
+CONDELL_TLS_KEY = os.environ.get("CONDELL_TLS_KEY", "")
+CONDELL_AUTHORIZER_URL = os.environ.get("CONDELL_AUTHORIZER_URL", "")
+CONDELL_TEAM_ID = os.environ.get("CONDELL_TEAM_ID", "")
+CONDELL_OUTPUT_HOST_ALLOWLIST = os.environ.get("CONDELL_OUTPUT_HOST_ALLOWLIST", "")
 PROGRAM_PATH = f"/v1/programs/{quote(PROGRAM_ID, safe='')}/lifecycle"
 FILLER_PATH = f"/v1/programs/{quote(PROGRAM_ID, safe='')}/fillers/"
 DESTINATION_PATH = f"/v1/programs/{quote(PROGRAM_ID, safe='')}/destinations/"
@@ -877,6 +885,8 @@ class LifecycleManager:
         self.state = store.load()
         self.transient_destination_selections: dict[str, dict[str, object]] = {}
         self.tape_active: Callable[[], bool] = lambda: False
+        # A live condell render order holds the one browser and display of this runtime.
+        self.render_active: Callable[[], bool] = lambda: False
         self.closed = threading.Event()
         if start_monitor:
             threading.Thread(target=self._monitor, daemon=True).start()
@@ -1357,6 +1367,10 @@ class LifecycleManager:
         if self.tape_active():
             return self._finish_command(
                 key, "start", sequence, "tape-active", 409, destination
+            )
+        if self.render_active():
+            return self._finish_command(
+                key, "start", sequence, "render-active", 409, destination
             )
         if (
             self.state.get("requestedState") == "running"
@@ -1883,8 +1897,6 @@ class SubprocessRender:
             self.process.wait(timeout=5)
 
 
-CONDELL_PREFIX = "/condell/v1/"
-CONDELL_STREAMS = CONDELL_PREFIX + "streams"
 RENDER: condell_render.RenderEngine | None = None
 
 
@@ -1894,15 +1906,30 @@ def render_engine() -> condell_render.RenderEngine:
     return RENDER
 
 
+CONDELL_SERVER: object | None = None
+
+
 def build_render_engine() -> condell_render.RenderEngine:
-    # Without a configured Authorizer every action fails closed (503).
+    # Without CONDELL_AUTHORIZER_URL every action fails closed (UNAVAILABLE).
     return condell_render.RenderEngine(
-        condell_auth.CachedAuthorizer(condell_auth.UnavailableAuthorizer(), time.monotonic),
+        condell_auth.build_authorizer(CONDELL_AUTHORIZER_URL, time.monotonic, CONDELL_TEAM_ID),
         SubprocessRender,
         time.monotonic,
         time.time,
         blocked=lambda: manager().pipeline.running(),
+        allowed_hosts=condell_render.output_hosts(CONDELL_OUTPUT_HOST_ALLOWLIST),
     )
+
+
+def start_condell_server(engine: condell_render.RenderEngine) -> object:
+    """Serve condell.v1.StreamControl; Target keys are accepted only on a TLS listener."""
+    tls = bool(CONDELL_TLS_CERT and CONDELL_TLS_KEY)
+    servicer = condell_grpc.StreamControlServicer(
+        engine, keys_over_tls=tls, service_version=os.environ.get("ALANA_BUILD_VERSION", "")
+    )
+    server = condell_grpc.build_server(servicer, CONDELL_GRPC_ADDRESS, CONDELL_TLS_CERT, CONDELL_TLS_KEY)
+    print(f"[control] condell StreamControl on {CONDELL_GRPC_ADDRESS} tls={int(tls)}", flush=True)
+    return server
 
 
 def manager() -> LifecycleManager:
@@ -2116,51 +2143,6 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def serve_condell(self, method: str) -> bool:
-        """The condell v1 render routes; False leaves the path to the other routes."""
-        split = urlsplit(self.path)
-        path = split.path
-        if not path.startswith(CONDELL_PREFIX):
-            return False
-        started = time.monotonic()
-        status, payload = 404, {"error": "not found"}
-        try:
-            try:
-                length = max(0, int(self.headers.get("Content-Length", "0")))
-            except ValueError:
-                length = 0
-            raw = self.rfile.read(length) if 0 < length <= 65536 else b""
-            if length > 65536:
-                self.discard_unexpected_body(length)
-            token = condell_auth.bearer_token(self.headers.get("Authorization", ""))
-            engine = render_engine()
-            stream_id = unquote(path[len(CONDELL_STREAMS) + 1 :]) if path.startswith(CONDELL_STREAMS + "/") else ""
-            query = dict(part.split("=", 1) for part in split.query.split("&") if "=" in part)
-            try:
-                if path == CONDELL_PREFIX + "capabilities" and method == "GET":
-                    status, payload = 200, engine.capabilities()
-                elif path == CONDELL_STREAMS and method == "GET":
-                    status, payload = 200, engine.list(token, query.get("allHolders") == "true")
-                elif stream_id and "/" not in stream_id and method == "PUT":
-                    try:
-                        body = json.loads(raw or b"null")
-                    except ValueError:
-                        body = None
-                    status, payload = 200, engine.apply(token, stream_id, body)
-                elif stream_id and "/" not in stream_id and method == "GET":
-                    found = engine.get(token, stream_id)
-                    status, payload = (404, {"error": "not found"}) if found is None else (200, found)
-                elif stream_id and "/" not in stream_id and method == "DELETE":
-                    generation = int(query["generation"]) if query.get("generation", "").isdigit() else None
-                    status, payload = 200, engine.stop(token, stream_id, generation)
-            except condell_render.CondellError as error:
-                status, payload = error.status, error.body()
-        finally:
-            self.response_status = status
-        self.send_json(status, payload)
-        METRICS.observe_http(method, "condell", status, time.monotonic() - started)
-        return True
-
     def authorize_and_scope(self) -> bool:
         if not condell_render.lifecycle_adapter_enabled(PROGRAM_ID):
             self.send_json(404, {"error": "not found"})
@@ -2178,7 +2160,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.serve_public("GET") or self.serve_condell("GET"):
+        if self.serve_public("GET"):
             return
         started = time.monotonic()
         self.response_status = 500
@@ -2240,8 +2222,6 @@ class Handler(BaseHTTPRequestHandler):
             METRICS.observe_http("GET", route, self.response_status, time.monotonic() - started)
 
     def do_PUT(self) -> None:  # noqa: N802
-        if self.serve_condell("PUT"):
-            return
         started = time.monotonic()
         self.response_status = 500
         path = urlsplit(self.path).path
@@ -2322,7 +2302,7 @@ class Handler(BaseHTTPRequestHandler):
             METRICS.observe_http("PUT", route, self.response_status, time.monotonic() - started)
 
     def do_DELETE(self) -> None:  # noqa: N802
-        if not self.serve_public("DELETE") and not self.serve_condell("DELETE"):
+        if not self.serve_public("DELETE"):
             self.send_error(501, "Unsupported method ('DELETE')")
 
     def do_POST(self) -> None:  # noqa: N802
@@ -2433,7 +2413,7 @@ def expire_leases() -> None:
 
 
 def main() -> None:
-    global MANAGER, RECORDER, TAPE, MCP_ENDPOINT, OAUTH_PROXY, RENDER
+    global MANAGER, RECORDER, TAPE, MCP_ENDPOINT, OAUTH_PROXY, RENDER, CONDELL_SERVER
     subprocess.run(["/usr/local/bin/validate-config.sh"], check=True)
     MANAGER = LifecycleManager(
         StateStore(),
@@ -2456,7 +2436,10 @@ def main() -> None:
     )
     manager().tape_active = TAPE.is_active
     RENDER = build_render_engine()
+    manager().render_active = RENDER.live
     threading.Thread(target=expire_leases, daemon=True).start()
+    # Idle until an order arrives: startup.sh runs only for a render order or a lifecycle start.
+    CONDELL_SERVER = start_condell_server(RENDER)
     # Without a Pompeii client every MCP decision is undecidable (503), and the sign-in
     # proxy has no Cognito seams, so both fail closed until the owner items are settled.
     # Without the modules or the mcp SDK in the image, both are absent and answer 503.
@@ -2474,7 +2457,8 @@ def main() -> None:
         pass
     finally:
         manager().closed.set()
-        render_engine().expire_all() if RENDER is not None else None
+        CONDELL_SERVER.stop(5)  # type: ignore[attr-defined]
+        render_engine().expire_all()
         recorder().close()
         manager().pipeline.stop()
         server.server_close()

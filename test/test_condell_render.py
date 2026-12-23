@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 import condell_auth  # noqa: E402
 import condell_render as cr  # noqa: E402
 
-VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "condell-pat-vectors.json")
+VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "vectors" / "pat.json")
 CTRL, OTHER, OP, OBS = "fixture-pat-controller", "fixture-pat-other", "fixture-pat-operator", "fixture-pat-publish"
 KEY_A, KEY_B = "pat-secret-croccante-KEY", "pat-secret-copacabana-KEY"
 
@@ -72,8 +72,10 @@ class EngineCase(unittest.TestCase):
             self.handles.append(handle)
             return handle
 
+        self.audits = []
         self.engine = cr.RenderEngine(self.authorizer, launch, self.clock, lambda: 1_800_000_000.0,
-                                      blocked=lambda: self.blocked)
+                                      blocked=lambda: self.blocked,
+                                      audit=lambda *line: self.audits.append(line))
 
     def reason(self, call, *args):
         with self.assertRaises(cr.CondellError) as caught:
@@ -90,7 +92,8 @@ class ApplyTests(EngineCase):
         status = self.engine.apply(CTRL, "s1", order())
         env = self.handles[0].env
         self.assertEqual(env["CHANNEL_BROWSER_URL"], "http://page.test/a")
-        self.assertEqual((env["RESOLUTION"], env["FPS"]), ("1280x720", "25"))
+        self.assertEqual((env["RESOLUTION"], env["WINDOW_SIZE"], env["FPS"]), ("1280x720", "1280x720", "25"))
+        self.assertEqual((env["VIDEO_MAXRATE"], env["VIDEO_BUFSIZE"]), ("3000k", "6000k"))
         self.assertEqual((env["VIDEO_BITRATE"], env["AUDIO_BITRATE"]), ("3000k", "96k"))
         self.assertEqual(env["RTMP_OUTPUTS"],
                          f"rtmp://croccante.test/live/{KEY_A},rtmp://copacabana.test/live/{KEY_B}")
@@ -261,6 +264,76 @@ class TargetIsolationTests(EngineCase):
 
     def test_redact(self):
         self.assertEqual(cr.redact(f"boom {KEY_A}", [KEY_A]), "boom [redacted]")
+
+
+class TrustTests(EngineCase):
+    """Rules 1, 6 and 7 and the TLS-only key rule; the Authorizer and audit sink are fakes."""
+
+    def test_authenticated_decision_without_principal_fails_closed(self):
+        self.authorizer.authorize = lambda token, permission: condell_auth.Decision(True, True, "allowed", "")
+        error = self.reason(self.engine.apply, CTRL, "s1", order())
+        self.assertEqual(error.reason, "unauthenticated")
+        self.assertEqual(self.handles, [])
+
+    def test_keys_need_a_tls_listener(self):
+        error = self.reason(self.engine.apply, CTRL, "s1", order(), False)
+        self.assertEqual((error.reason, error.message), ("invalid-argument", "a target key needs a TLS listener"))
+        # Authorization still comes first: an unknown caller is unauthenticated, not invalid.
+        self.assertEqual(self.reason(self.engine.apply, "nope", "s1", order(), False).reason, "unauthenticated")
+        self.assertEqual(self.handles, [])
+
+    def test_output_host_allowlist(self):
+        self.engine.allowed_hosts = frozenset({"croccante.test"})
+        error = self.reason(self.engine.apply, CTRL, "s1", order())
+        self.assertEqual(error.reason, "permission-denied")
+        self.assertEqual(self.handles, [])
+        allowed = [{"id": "croccante", "url": "rtmp://croccante.test/live", "key": KEY_A}]
+        self.assertEqual(self.engine.apply(CTRL, "s1", order(outputs=allowed))["streamId"], "s1")
+
+    def test_output_hosts_configuration(self):
+        self.assertIsNone(cr.output_hosts(None))
+        self.assertIsNone(cr.output_hosts(" , "))
+        self.assertEqual(cr.output_hosts("A.test, b.test"), {"a.test", "b.test"})
+
+    def test_every_decision_is_audited_without_token_or_key(self):
+        self.engine.apply(CTRL, "s1", order(2))
+        self.reason(self.engine.apply, OTHER, "s1", order(3))
+        self.engine.apply(OP, "s1", order(1))
+        self.reason(self.engine.apply, "nope", "s1", order(1))
+        self.engine.stop(OP, "s1", 1)
+        self.engine.list(OP, True)
+        self.assertEqual(self.audits, [
+            ("principal-controller", cr.APPLY, "s1", 2, "accepted"),
+            ("principal-other", cr.APPLY, "s1", 3, "stream-claimed"),
+            ("principal-operator", cr.APPLY, "s1", 1, "takeover"),
+            ("", cr.APPLY, "s1", 1, "unauthenticated"),
+            ("principal-operator", cr.STOP, "s1", 1, "accepted"),
+            ("principal-operator", cr.ADMIN, "", None, "accepted"),
+        ])
+        self.assertNotIn(KEY_A, repr(self.audits))
+        self.assertNotIn(CTRL, repr(self.audits))
+        self.assertEqual(self.reason(self.engine.apply, CTRL, "s1", "text").reason, "invalid-argument")
+        self.assertEqual(self.audits[-1], ("principal-controller", cr.APPLY, "s1", None, "invalid-argument"))
+
+    def test_audit_line_format(self):
+        import io
+        from contextlib import redirect_stdout
+
+        with redirect_stdout(io.StringIO()) as output:
+            cr.audit_line("principal-a", cr.APPLY, "s1", 4, "accepted")
+            cr.audit_line("", cr.READ, "", None, "unauthenticated")
+        self.assertEqual(output.getvalue().splitlines(), [
+            "[condell] event=decision principal=principal-a permission=condell:stream:apply stream=s1 generation=4 reason=accepted",
+            "[condell] event=decision principal=- permission=condell:stream:read stream=- generation=- reason=unauthenticated",
+        ])
+
+    def test_live_tracks_the_claim_and_its_lease(self):
+        self.assertFalse(self.engine.live())
+        self.engine.apply(CTRL, "s1", order(lease=30))
+        self.assertTrue(self.engine.live())
+        self.clock.now += 30
+        self.assertFalse(self.engine.live())
+        self.assertTrue(self.handles[0].stopped)
 
 
 class GateTests(unittest.TestCase):
