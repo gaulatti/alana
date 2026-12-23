@@ -1,0 +1,49 @@
+# The one program this Helix runtime renders, how it encodes, and where it sends it.
+#
+# Owner ruling 2026-12-22: for v1 the source is hardcoded here, in config and not in code, to
+# the ModoItaliano program page. The per-order source of alana#45 replaces it: deleting
+# CHANNEL_BROWSER_URL and PROGRAM_ID below is the whole switch.
+#
+# Encoder (owner, 2026-12-22): NVENC on Helix's RTX 4060 to spare the CPU. GPU_TYPE=NVIDIA makes
+# startup.sh encode with h264_nvenc (Debian's amd64 ffmpeg is built with ffnvcodec and loads the
+# driver's libnvidia-encode at run time). The nvidia RuntimeClass and the NVIDIA device plugin
+# provide the GPU and the driver libraries. ALLOW_SOFTWARE_FALLBACK=0: a missing GPU fails loudly
+# instead of falling back to libx264 on the CPU.
+#
+# RTMP_OUTPUTS is Croccante's ingest NodePort (pinned chain contract, 192.168.0.99:31935)
+# until a condell render order's target replaces it. CROCCANTE_CONTROL_URL is Croccante's
+# condell NodePort (31951), the only Croccante control endpoint the chain contract opens.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alana
+spec:
+  template:
+    spec:
+      runtimeClassName: nvidia
+      containers:
+        - name: alana
+          env:
+            - name: PROGRAM_ID
+              value: modoitaliano.tv
+            - name: CHANNEL_BROWSER_URL
+              value: https://alcantara.gaulatti.com/program/modoitaliano.tv
+            - name: RTMP_OUTPUTS
+              value: rtmp://192.168.0.99:31935/ingest/modoitaliano.tv
+            - name: CROCCANTE_CONTROL_URL
+              value: http://192.168.0.99:31951
+            - name: GPU_TYPE
+              value: NVIDIA
+            - name: ALLOW_SOFTWARE_FALLBACK
+              value: "0"
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: video,compute,utility
+          resources:
+            requests:
+              cpu: 1500m
+              memory: 4Gi
+              nvidia.com/gpu: 1
+            limits:
+              cpu: "3"
+              memory: 4Gi
+              nvidia.com/gpu: 1

@@ -1,0 +1,68 @@
+# The namespace is default-deny plus allow-dns (platform facts); this policy opens what the
+# renderer needs, and nothing else.
+#
+# Ingress: the condell port only, from the LAN (Alcántara's host). The control API (8080) and
+# Chrome DevTools (9222) take no ingress.
+#
+# Egress:
+# - Croccante on the Helix node: 31935 (RTMP ingest) and 31951 (condell, and the control
+#   endpoint CROCCANTE_CONTROL_URL points at), pinned in the chain contract.
+# - The same Croccante traffic after kube-proxy translates the NodePort to the Croccante pod.
+#   A CNI that enforces policy after DNAT sees the pod address in namespace croccante, not
+#   192.168.0.99, so the rule above alone would drop it. Croccante's own ingress policy
+#   decides which of its ports accept Alana.
+# - HTTPS (443): the Alcántara program page and what it loads.
+# - DNS, so the policy stands on its own if allow-dns ever changes.
+# Secrets reach the pod through ExternalSecrets (ESO talks to AWS, not the pod), so the pod
+# needs no other AWS egress than 443.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: alana-renderer
+  labels:
+    app: alana
+spec:
+  podSelector:
+    matchLabels:
+      app: alana
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 50051
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 192.168.0.99/32
+      ports:
+        - protocol: TCP
+          port: 31935
+        - protocol: TCP
+          port: 31951
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: croccante
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

@@ -1,0 +1,108 @@
+# The Alana renderer (alana#46-1): Chromium on Xvfb, captured by ffmpeg and published as RTMP.
+#
+# One replica and Recreate: a renderer is a single publisher, so the old pod is gone before
+# the new one starts. The picture profile (1080p30, 6000k) is common; the encoder, the GPU,
+# the CPU and memory, the program, its source page and its outputs are set by the overlay
+# (overlays/helix: NVENC on the Helix RTX 4060).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alana
+  labels:
+    app: alana
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: alana
+  template:
+    metadata:
+      labels:
+        app: alana
+    spec:
+      # Alana never calls the Kubernetes API.
+      automountServiceAccountToken: false
+      # A Stop or a tape Stop finalizes the recording (RECORDING_FINALIZE_TIMEOUT 120 s).
+      terminationGracePeriodSeconds: 150
+      containers:
+        - name: alana
+          # The committed tag is a placeholder. The deploy pins the image by digest
+          # (kustomize edit set image) before it applies anything.
+          image: ghcr.io/gaulatti/alana:latest
+          ports:
+            - name: control
+              containerPort: 8080
+            - name: condell
+              containerPort: 50051
+          env:
+            - name: RESOLUTION
+              value: 1920x1080
+            - name: FPS
+              value: "30"
+            - name: VIDEO_BITRATE
+              value: 6000k
+            - name: LIVEKIT_ENABLED
+              value: "0"
+            - name: STALL_TIMEOUT
+              value: "30"
+            - name: RESTART_BACKOFF
+              value: "5"
+            - name: MAX_BACKOFF
+              value: "60"
+            - name: HEALTHY_RESET_SECONDS
+              value: "60"
+            - name: PIPELINE_READY_TIMEOUT
+              value: "90"
+            - name: CONTROL_RETRY_SECONDS
+              value: "5"
+            # Below the 20Gi alana-state claim (15 GiB), with the default 1 GiB free floor.
+            - name: RECORDING_QUOTA_BYTES
+              value: "16106127360"
+            # The paths docker-compose.yml mounts its secrets at.
+            - name: ALANA_CONTROL_TOKEN_FILE
+              value: /run/secrets/alana-control-token
+            - name: CROCCANTE_CONTROL_TOKEN_FILE
+              value: /run/secrets/croccante-control-token
+          # The image health check: healthy while explicitly stopped; while running it needs
+          # the browser and every encoder alive. Readiness only, as in Compose: an unhealthy
+          # renderer recovers through its own bounded restarts, not by losing the pod.
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/healthcheck.sh"]
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/alana
+            - name: tokens
+              mountPath: /run/secrets
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: alana-state
+        # Both tokens as files at /run/secrets/<name>, the Compose secret layout.
+        - name: tokens
+          projected:
+            sources:
+              - secret:
+                  name: alana-control-token
+                  items:
+                    - key: token
+                      path: alana-control-token
+              - secret:
+                  name: croccante-control-token
+                  items:
+                    - key: token
+                      path: croccante-control-token
+        # Chromium's shared memory (Compose: shm_size).
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
