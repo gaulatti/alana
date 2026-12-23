@@ -1,20 +1,19 @@
 name: Build → GHCR → Deploy (Helix)
 
-# alana#46-2. A push to main deploys once its CI run ("Alana CI") is green: the image is built
-# and pushed to GHCR, then the helix-deploy runner pins the overlay to that image's digest,
-# applies it and waits for the rollout. A manual dispatch from main does the same.
+# alana#46-2. A push to main deploys: the image is built and pushed to GHCR, then the
+# helix-deploy runner pins the overlay to that image's digest, applies it and waits for the
+# rollout. A manual dispatch from main does the same. The deploy does not wait on "Alana CI":
+# CI is disabled in every owner repo (owner ruling 2026-12-21), so a CI gate would never fire.
 on:
-  workflow_run:
-    workflows: [Alana CI]
-    types: [completed]
+  push:
     branches: [main]
   workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
   IMAGE: ghcr.io/${{ github.repository }}
-  # The commit CI verified (workflow_run), or the dispatched commit.
-  SHIP_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  # The pushed or dispatched commit.
+  SHIP_SHA: ${{ github.sha }}
 
 concurrency:
   group: ${{ github.workflow }}
@@ -25,11 +24,8 @@ jobs:
   build:
     name: Build & push
     if: >-
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'main') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -39,7 +35,7 @@ jobs:
       # The deploy pulls exactly the image built here.
       digest: ${{ steps.build.outputs.digest }}
     steps:
-      - name: Checkout the verified commit
+      - name: Checkout the commit to ship
         uses: actions/checkout@v4
         with:
           ref: ${{ env.SHIP_SHA }}
@@ -85,7 +81,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout the verified commit
+      - name: Checkout the commit to ship
         uses: actions/checkout@v4
         with:
           ref: ${{ env.SHIP_SHA }}

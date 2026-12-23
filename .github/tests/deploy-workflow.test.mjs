@@ -16,21 +16,22 @@ const ci = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
 const DIGEST = `sha256:${'b'.repeat(64)}`;
 const HEAD = 'c'.repeat(40);
 
-function context({event = 'workflow_run', conclusion = 'success', runEvent = 'push', branch = 'main', ref = 'refs/heads/main', build = 'success', digest = DIGEST} = {}) {
+function context({event = 'push', ref = 'refs/heads/main', build = 'success', digest = DIGEST} = {}) {
   return {
-    github: {event_name: event, ref, sha: 'd'.repeat(40), repository: 'gaulatti/alana', event: event === 'workflow_run' ? {workflow_run: {conclusion, event: runEvent, head_branch: branch, head_sha: HEAD}} : {}},
+    github: {event_name: event, ref, sha: HEAD, repository: 'gaulatti/alana', event: {}},
     needs: {build: {result: build, outputs: {digest}}},
   };
 }
 const runs = (job, options) => allowed(deploy.jobs[job].if, context(options));
 const step = name => deploy.jobs.deploy.steps.find(s => s.name === name);
 
-test('the workflow starts only after Alana CI completes on main, or by dispatch', () => {
-  assert.deepEqual(Object.keys(deploy.on).sort(), ['workflow_dispatch', 'workflow_run']);
-  assert.deepEqual(deploy.on.workflow_run, {workflows: [ci.name], types: ['completed'], branches: ['main']});
+test('the workflow starts on a push to main, or by dispatch, without waiting on CI', () => {
+  assert.deepEqual(Object.keys(deploy.on).sort(), ['push', 'workflow_dispatch']);
+  assert.deepEqual(deploy.on.push, {branches: ['main']});
+  assert.ok(!JSON.stringify(deploy).includes(ci.name), 'no CI gate: CI is disabled');
 });
 
-test('a push to main with green CI builds and deploys the CI-verified commit', () => {
+test('a push to main builds and deploys the pushed commit', () => {
   assert.equal(runs('build', {}), true);
   assert.equal(runs('deploy', {}), true);
   assert.equal(evaluate(deploy.env.SHIP_SHA, context()).coerceString(), HEAD);
@@ -38,17 +39,15 @@ test('a push to main with green CI builds and deploys the CI-verified commit', (
   assert.equal(deploy.jobs.deploy.steps[0].with.ref, '${{ env.SHIP_SHA }}');
 });
 
-test('red, cancelled or non-push CI, and other branches, never build', () => {
-  for (const conclusion of ['failure', 'cancelled', 'skipped']) assert.equal(runs('build', {conclusion}), false, conclusion);
-  for (const runEvent of ['pull_request', 'pull_request_target', 'workflow_dispatch', 'issue_comment']) assert.equal(runs('build', {runEvent}), false, runEvent);
-  assert.equal(runs('build', {branch: 'policy-install/pr-24'}), false);
-  for (const event of ['push', 'pull_request', 'pull_request_target']) assert.equal(runs('build', {event}), false, event);
+test('other branches and other events never build', () => {
+  assert.equal(runs('build', {ref: 'refs/heads/policy-install/pr-24'}), false);
+  for (const event of ['pull_request', 'pull_request_target', 'issue_comment', 'workflow_run']) assert.equal(runs('build', {event}), false, event);
 });
 
 test('a dispatch deploys main only', () => {
   assert.equal(runs('build', {event: 'workflow_dispatch'}), true);
   assert.equal(runs('build', {event: 'workflow_dispatch', ref: 'refs/heads/feature'}), false);
-  assert.equal(evaluate(deploy.env.SHIP_SHA, context({event: 'workflow_dispatch'})).coerceString(), 'd'.repeat(40));
+  assert.equal(evaluate(deploy.env.SHIP_SHA, context({event: 'workflow_dispatch'})).coerceString(), HEAD);
 });
 
 test('a failed build or a build without a digest never deploys', () => {

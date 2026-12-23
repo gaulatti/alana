@@ -46,8 +46,8 @@ The overlay encodes on Helix's RTX 4060 (owner, 2026-12-22), to spare the CPU:
 
 ## Deploy
 
-`.github/workflows/deploy.yml` runs when `Alana CI` completes green for a push to `main`, or
-on a manual dispatch from `main`:
+`.github/workflows/deploy.yml` runs on a push to `main`, or on a manual dispatch from `main`.
+It doesn't wait on `Alana CI`, which is disabled (owner ruling 2026-12-21):
 
 1. **Build & push** (`ubuntu-latest`): builds the CI-verified commit for `linux/amd64` and
    pushes `ghcr.io/gaulatti/alana:latest` and `:<sha>`. The job outputs the image digest.
