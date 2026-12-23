@@ -3,10 +3,10 @@
 The control API is a fake opener keyed by path; no socket is opened.
 """
 
+import importlib.util
 import io
 import json
 import runpy
-import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -15,10 +15,10 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 ROOT = Path(__file__).resolve().parents[1]
-GATE = ROOT / "deploy" / "k8s" / "live_gate.py"
-sys.path.insert(0, str(GATE.parent))
-
-import live_gate  # noqa: E402
+# deploy/k8s is not a package: the deploy runs the file as a script, so the test loads it by path.
+SPEC = importlib.util.spec_from_file_location("live_gate", ROOT / "deploy" / "k8s" / "live_gate.py")
+live_gate = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(live_gate)
 
 STOPPED = {"requestedState": "stopped", "actualState": "stopped"}
 IDLE_TAPE = {"tape": {"enabled": True, "active": False, "pipelineHealthy": False}}
@@ -136,7 +136,7 @@ class LiveGateTests(unittest.TestCase):
         output = io.StringIO()
         with unittest.mock.patch.dict("os.environ", {"PROGRAM_ID": ""}), redirect_stdout(output):
             with self.assertRaises(SystemExit) as exit_:
-                runpy.run_path(str(GATE), run_name="__main__")
+                runpy.run_path(str(ROOT / "deploy" / "k8s" / "live_gate.py"), run_name="__main__")
         self.assertEqual(exit_.exception.code, 0)
         self.assertEqual(output.getvalue(), "unknown:no-program\n")
 
