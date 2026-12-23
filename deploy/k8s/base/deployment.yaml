@@ -1,10 +1,9 @@
 # The Alana renderer (alana#46-1): Chromium on Xvfb, captured by ffmpeg and published as RTMP.
 #
 # One replica and Recreate: a renderer is a single publisher, so the old pod is gone before
-# the new one starts. Helix has no NVIDIA device plugin, so v1 encodes in software (libx264
-# veryfast, 1080p30, 6000k); the requests reserve the 2-3 cores that takes.
-#
-# The program, its source page and its outputs are not here: overlays/helix sets them.
+# the new one starts. The picture profile (1080p30, 6000k) is common; the encoder, the GPU,
+# the CPU and memory, the program, its source page and its outputs are set by the overlay
+# (overlays/helix: NVENC on the Helix RTX 4060).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -38,14 +37,6 @@ spec:
             - name: condell
               containerPort: 50051
           env:
-            - name: GPU_TYPE
-              value: ""
-            - name: VIDEO_ENCODER
-              value: libx264
-            - name: ALLOW_SOFTWARE_FALLBACK
-              value: "1"
-            - name: X264_PRESET
-              value: veryfast
             - name: RESOLUTION
               value: 1920x1080
             - name: FPS
@@ -74,13 +65,6 @@ spec:
               value: /run/secrets/alana-control-token
             - name: CROCCANTE_CONTROL_TOKEN_FILE
               value: /run/secrets/croccante-control-token
-          resources:
-            requests:
-              cpu: "3"
-              memory: 4Gi
-            limits:
-              cpu: "4"
-              memory: 4Gi
           # The image health check: healthy while explicitly stopped; while running it needs
           # the browser and every encoder alive. Readiness only, as in Compose: an unhealthy
           # renderer recovers through its own bounded restarts, not by losing the pod.

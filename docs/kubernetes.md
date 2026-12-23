@@ -13,12 +13,12 @@ pinned chain contract (Helix, v1):
 
 | File | What it holds |
 |---|---|
-| `base/deployment.yaml` | One replica, `Recreate` (a renderer is a single publisher). Software encode: `GPU_TYPE` empty, `libx264` `veryfast`, `ALLOW_SOFTWARE_FALLBACK=1`, 1920x1080 at 30 fps, 6000k. CPU request 3, limit 4, memory 4Gi. `/dev/shm` is a 2Gi memory `emptyDir`. The readiness probe is the image health check. |
+| `base/deployment.yaml` | One replica, `Recreate` (a renderer is a single publisher). The common picture profile: 1920x1080 at 30 fps, 6000k. `/dev/shm` is a 2Gi memory `emptyDir`. The readiness probe is the image health check. Encoder, GPU and resources come from the overlay. |
 | `base/externalsecret.yaml` | `alana-control-token` from `k8s/alana/control-token` and `croccante-control-token` from `k8s/croccante/control-token`, through the `aws-sm` ClusterSecretStore with `data[].remoteRef.key` (plain strings). |
 | `base/pvc.yaml` | `alana-state` (20Gi, `local-path`) at `/var/lib/alana`: lifecycle state and recordings. `RECORDING_QUOTA_BYTES` is 15 GiB so a recording fails closed before the claim fills. |
 | `base/service.yaml` | `alana-condell`, NodePort 31952, to the container port `condell` (50051, the gRPC listener alana#45 adds). Until an image serves it, nothing listens behind it. |
 | `base/networkpolicy.yaml` | Ingress: the condell port from `192.168.0.0/16`. Egress: `192.168.0.99/32` on 31935 and 31951, the same Croccante traffic to namespace `croccante` after the NodePort DNAT, HTTPS 443, and DNS. |
-| `overlays/helix/program.yaml` | The Helix program: `PROGRAM_ID=modoitaliano.tv`, `CHANNEL_BROWSER_URL`, `RTMP_OUTPUTS=rtmp://192.168.0.99:31935/ingest/modoitaliano.tv` and `CROCCANTE_CONTROL_URL=http://192.168.0.99:31951`. |
+| `overlays/helix/program.yaml` | The Helix program: `PROGRAM_ID=modoitaliano.tv`, `CHANNEL_BROWSER_URL`, `RTMP_OUTPUTS=rtmp://192.168.0.99:31935/ingest/modoitaliano.tv` and `CROCCANTE_CONTROL_URL=http://192.168.0.99:31951`. The encoder: NVENC on the RTX 4060 (see below). |
 | `live_gate.py` | The deploy's on-air check, run inside the live container. |
 
 The tokens are mounted as files at `/run/secrets/alana-control-token` and
@@ -28,6 +28,21 @@ in git.
 The hardcoded source lives only in `overlays/helix/program.yaml`. When render orders carry
 the source (alana#45), deleting `CHANNEL_BROWSER_URL` and `PROGRAM_ID` there is the switch.
 Until then `RTMP_OUTPUTS` points at Croccante's ingest; a render order's target replaces it.
+
+## NVENC on Helix
+
+The overlay encodes on Helix's RTX 4060 (owner, 2026-12-22), to spare the CPU:
+
+- `runtimeClassName: nvidia` and `nvidia.com/gpu: 1` (request and limit). The RuntimeClass
+  and the NVIDIA device plugin are platform steps on the cluster.
+- `GPU_TYPE=NVIDIA`: `startup.sh` encodes every RTMP output with `h264_nvenc`
+  (`-preset p4 -tune ll`). The image needs no change: Debian bookworm's amd64 `ffmpeg` is built
+  with `ffnvcodec` (Build-Depends `libffmpeg-nvenc-dev`) and loads the driver's
+  `libnvidia-encode` at run time, which the NVIDIA runtime mounts for the `video` capability.
+- `NVIDIA_VISIBLE_DEVICES=all`, `NVIDIA_DRIVER_CAPABILITIES=video,compute,utility`.
+- `ALLOW_SOFTWARE_FALLBACK=0`: without a working GPU the encoder fails and restarts with
+  backoff instead of falling back to `libx264` on the CPU.
+- CPU request 1500m, limit 3; memory 4Gi (request and limit).
 
 ## Deploy
 
@@ -75,5 +90,9 @@ the Deployment to zero first.
   serves them there.
 - The on-air check reads the legacy lifecycle and tape. A condell render order (alana#45)
   is not checked yet.
+- Recording still encodes in software (`libx264` at `RECORDING_X264_PRESET`) while a Start or
+  a tape runs, and shares the 3-CPU limit.
+- With a GPU encoder the live profile is unqualified (`GET .../live-profile` answers 404), so
+  no television filler can become ready on this runtime until NVENC is qualified.
 - The image is pulled from GHCR without an image pull secret, so the `alana` package must be
   public.

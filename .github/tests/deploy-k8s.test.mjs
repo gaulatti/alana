@@ -57,10 +57,18 @@ test('the hardcoded source and program live only in the helix overlay', () => {
   assert.deepEqual(carriers, ['deploy/k8s/overlays/helix/program.yaml']);
 });
 
-test('one Recreate replica with the pinned CPU, memory and /dev/shm', () => {
+test('one Recreate replica with the pinned CPU, memory, GPU and /dev/shm', () => {
   assert.equal(deployment.spec.replicas, 1);
   assert.deepEqual(deployment.spec.strategy, {type: 'Recreate'});
-  assert.deepEqual(container.resources, {requests: {cpu: '3', memory: '4Gi'}, limits: {cpu: '4', memory: '4Gi'}});
+  // The base leaves resources to the overlay; the overlay sets them whole.
+  assert.equal(container.resources, undefined);
+  const resources = patch.spec.template.spec.containers.find(c => c.name === 'alana').resources;
+  assert.deepEqual(resources, {
+    requests: {cpu: '1500m', memory: '4Gi', 'nvidia.com/gpu': 1},
+    limits: {cpu: '3', memory: '4Gi', 'nvidia.com/gpu': 1},
+  });
+  assert.equal(patch.spec.template.spec.runtimeClassName, 'nvidia');
+  assert.equal(deployment.spec.template.spec.runtimeClassName, undefined);
   const volumes = Object.fromEntries(deployment.spec.template.spec.volumes.map(volume => [volume.name, volume]));
   const mounts = Object.fromEntries(container.volumeMounts.map(mount => [mount.mountPath, mount.name]));
   assert.deepEqual(volumes[mounts['/dev/shm']].emptyDir, {medium: 'Memory', sizeLimit: '2Gi'});
@@ -70,11 +78,18 @@ test('one Recreate replica with the pinned CPU, memory and /dev/shm', () => {
   assert.deepEqual(deployment.spec.template.metadata.labels, {app: 'alana'});
 });
 
-test('v1 encodes in software at 1080p30 and 6000k', () => {
+test('Helix encodes with NVENC at 1080p30 and 6000k, and a missing GPU never falls back to the CPU', () => {
   for (const [name, value] of Object.entries({
-    GPU_TYPE: '', VIDEO_ENCODER: 'libx264', ALLOW_SOFTWARE_FALLBACK: '1', X264_PRESET: 'veryfast',
-    RESOLUTION: '1920x1080', FPS: '30', VIDEO_BITRATE: '6000k', LIVEKIT_ENABLED: '0',
+    GPU_TYPE: 'NVIDIA', ALLOW_SOFTWARE_FALLBACK: '0', NVIDIA_VISIBLE_DEVICES: 'all',
+    NVIDIA_DRIVER_CAPABILITIES: 'video,compute,utility', RESOLUTION: '1920x1080', FPS: '30',
+    VIDEO_BITRATE: '6000k', LIVEKIT_ENABLED: '0',
   })) assert.equal(effectiveEnv[name], value, name);
+  // The encoder choice is the overlay's alone.
+  for (const name of ['GPU_TYPE', 'ALLOW_SOFTWARE_FALLBACK', 'VIDEO_ENCODER']) assert.equal(env(container.env)[name], undefined, name);
+  // startup.sh maps GPU_TYPE=NVIDIA to h264_nvenc for every RTMP output.
+  const startup = readFileSync(join(root, 'startup.sh'), 'utf8');
+  assert.match(startup, /case "\$\{GPU_TYPE:-\}" in NVIDIA\) rtmp_encoder=h264_nvenc/);
+  assert.match(startup, /h264_nvenc\) VIDEO_ARGS=\(-c:v h264_nvenc /);
 });
 
 test('outputs go to the Croccante ingest NodePort', () => {
@@ -161,8 +176,9 @@ test('the effective pod env passes the image config validation', () => {
   }
 });
 
-test('every env name the pod sets is one the image reads', () => {
+test('every env name the pod sets is one the image or the NVIDIA runtime reads', () => {
   const sources = ['startup.sh', 'validate-config.sh', 'control-server.py', 'recording.py']
     .map(file => readFileSync(join(root, file), 'utf8')).join('\n');
-  for (const name of Object.keys(effectiveEnv)) assert.ok(sources.includes(name), name);
+  // NVIDIA_* are read by the NVIDIA container runtime, not by the image.
+  for (const name of Object.keys(effectiveEnv).filter(name => !name.startsWith('NVIDIA_'))) assert.ok(sources.includes(name), name);
 });
