@@ -7,6 +7,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 ARG ALANA_BUILD_VERSION=dev
 ENV ALANA_BUILD_VERSION=${ALANA_BUILD_VERSION}
 ENV HOME=/config
+# The condell StreamControl gRPC listener (condell_grpc.py). Setting it starts the server.
+ENV CONDELL_GRPC_ADDRESS=0.0.0.0:50051
 WORKDIR /config
 
 # 1. Install core dependencies: X server, PulseAudio, ffmpeg, and Chrome runtime deps
@@ -24,6 +26,7 @@ RUN architecture="$(dpkg --print-architecture)" \
     pulseaudio \
     pulseaudio-utils \
     python3 \
+    python3-pip \
     ffmpeg \
     vainfo \
     libva2 \
@@ -61,6 +64,11 @@ RUN architecture="$(dpkg --print-architecture)" \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+# The gRPC binding and the Authorize client (the stubs in proto_gen/ come from proto/).
+COPY requirements-condell.txt /tmp/requirements-condell.txt
+RUN python3 -m pip install --no-cache-dir --break-system-packages -r /tmp/requirements-condell.txt \
+    && rm -f /tmp/requirements-condell.txt
+
 # Used by the optional LiveKit leg to publish ffmpeg's H.264/Opus socket outputs
 # directly to a LiveKit room as a normal WebRTC participant.
 ARG LIVEKIT_CLI_VERSION=2.18.2
@@ -78,11 +86,12 @@ RUN architecture="$(dpkg --print-architecture)" \
     && rm -f "/tmp/${archive}" /tmp/livekit-checksums.txt
 
 # Add runtime scripts
-COPY startup.sh validate-config.sh healthcheck.sh control-server.py condell_auth.py condell_render.py alana_metrics.py audio_chain.py metrics-event.py recording.py /usr/local/bin/
-RUN chmod +x /usr/local/bin/startup.sh /usr/local/bin/validate-config.sh /usr/local/bin/healthcheck.sh /usr/local/bin/control-server.py /usr/local/bin/metrics-event.py /usr/local/bin/recording.py /usr/local/bin/audio_chain.py /usr/local/bin/condell_auth.py /usr/local/bin/condell_render.py
+COPY startup.sh validate-config.sh healthcheck.sh control-server.py condell_auth.py condell_render.py condell_grpc.py condell_proto.py alana_metrics.py audio_chain.py metrics-event.py recording.py /usr/local/bin/
+COPY proto_gen /usr/local/bin/proto_gen
+RUN chmod +x /usr/local/bin/startup.sh /usr/local/bin/validate-config.sh /usr/local/bin/healthcheck.sh /usr/local/bin/control-server.py /usr/local/bin/metrics-event.py /usr/local/bin/recording.py /usr/local/bin/audio_chain.py /usr/local/bin/condell_auth.py /usr/local/bin/condell_render.py /usr/local/bin/condell_grpc.py /usr/local/bin/condell_proto.py
 
-# Expose Chrome DevTools remote debugging port
-EXPOSE 8080 9222
+# Expose Chrome DevTools remote debugging port and the condell StreamControl gRPC port
+EXPOSE 8080 9222 50051
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=45s --retries=3 CMD ["/usr/local/bin/healthcheck.sh"]
 

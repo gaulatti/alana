@@ -1,0 +1,8 @@
+# gRPC StreamControl (condell v1 render role) and the Authorize client.
+# Stubs under proto_gen/ are generated from proto/ with grpc_tools.protoc (see test/integration/condell_container.sh).
+grpcio==1.86.1
+grpcio-status==1.86.1
+googleapis-common-protos==1.76.0
+protobuf==6.33.6
+# Only needed to regenerate proto_gen/; the runtime image installs it too.
+grpcio-tools==1.80.0

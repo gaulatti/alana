@@ -7,12 +7,19 @@ module except through the launcher environment.
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 import threading
 from datetime import datetime, timezone
 from typing import Callable, Mapping
+from urllib.parse import urlsplit
 
 from condell_auth import Authorizer, AuthorizerUnavailable
+
+# Rule 7: every decision is audited with principal_id, permission, stream id, generation and
+# reason. Tokens and keys are never passed to this logger.
+AUDIT_LOG = logging.getLogger("condell.audit")
 
 STREAM_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TARGET_ID = STREAM_ID
@@ -40,12 +47,19 @@ def lifecycle_adapter_enabled(program_id: str | None) -> bool:
     return bool((program_id or "").strip())
 
 
+def audit(**fields: object) -> None:
+    """One audit record (rule 7). Callers pass identifiers and reasons only."""
+    AUDIT_LOG.info("condell.audit %s", json.dumps(fields, sort_keys=True, default=str))
+
+
 class CondellError(Exception):
-    def __init__(self, reason: str, message: str = ""):
+    def __init__(self, reason: str, message: str = "", principal: str = ""):
         super().__init__(message or reason)
         self.reason = reason
         self.status = HTTP_STATUS[reason]
         self.message = message or reason
+        # The principal the Authorizer named, when it answered (known even on a refusal).
+        self.principal = principal
 
     def body(self) -> dict[str, str]:
         return {"error": self.message, "reason": self.reason}
@@ -114,7 +128,7 @@ def validate_order(stream_id: str, body: object) -> dict[str, object]:
         if any(target_id == t["id"] for t in targets):
             raise CondellError("invalid-argument", "duplicate output id")
         if item.get("keyRef") is not None:
-            raise CondellError("invalid-argument", "keyRef is not supported by this runtime")
+            raise CondellError("invalid-argument", "output key must be a raw key sent over TLS; keyRef is not resolved here")
         if (
             not isinstance(target_url, str)
             or not re.fullmatch(r"(?:%s)://[^\s,@?#]+" % "|".join(OUTPUT_SCHEMES), target_url)
@@ -159,12 +173,15 @@ class RenderEngine:
         clock: Callable[[], float],
         wall_clock: Callable[[], float] | None = None,
         blocked: Callable[[], bool] = lambda: False,
+        output_hosts: frozenset[str] | None = None,
     ):
         self.authorizer = authorizer
         self.launcher = launcher
         self.clock = clock
         self.wall_clock = wall_clock or clock
         self.blocked = blocked
+        # Rule 6: when configured, an output host outside this set is refused.
+        self.output_hosts = output_hosts
         self.claim: Claim | None = None
         self.lock = threading.RLock()
 
@@ -177,17 +194,19 @@ class RenderEngine:
         if not decision.authenticated:
             raise CondellError("unauthenticated", "invalid token")
         if not decision.allowed:
-            raise CondellError("permission-denied", f"{permission} not granted")
+            raise CondellError("permission-denied", f"{permission} not granted", decision.principal_id)
         return decision.principal_id
 
-    def _may_take_over(self, token: str) -> bool:
+    def _may_take_over(self, token: str, stream_id: str, generation: object) -> bool:
         try:
-            self._authorize(token, TAKEOVER)
-            return True
+            principal = self._authorize(token, TAKEOVER)
         except CondellError as error:
             if error.reason == "authorizer-unavailable":
                 raise
             return False
+        audit(event="takeover", principal=principal, permission=TAKEOVER, stream_id=stream_id,
+              generation=generation, outcome="allowed")
+        return True
 
     # -- lease ---------------------------------------------------------
     def expire(self) -> None:
@@ -219,6 +238,10 @@ class RenderEngine:
     def apply(self, token: str, stream_id: str, body: object) -> dict[str, object]:
         principal = self._authorize(token, APPLY)
         order = validate_order(stream_id, body)
+        if self.output_hosts is not None and any(
+            urlsplit(target["url"]).hostname not in self.output_hosts for target in order["outputs"]  # type: ignore[attr-defined]
+        ):
+            raise CondellError("permission-denied", "output host is not allowed", principal)
         with self.lock:
             self.expire()
             claim = self.claim
@@ -228,7 +251,7 @@ class RenderEngine:
                 raise CondellError("capacity", "the lifecycle pipeline is running")
             if claim is not None:
                 if claim.principal != principal:
-                    if not self._may_take_over(token):
+                    if not self._may_take_over(token, stream_id, order["generation"]):
                         raise CondellError("stream-claimed", "stream is held by another principal")
                 else:
                     held = int(claim.order["generation"])  # type: ignore[call-overload]
@@ -253,9 +276,15 @@ class RenderEngine:
             claim = self.claim
             if claim is None or claim.stream_id != stream_id:
                 return None
-            if claim.principal != principal and not self._may_take_over(token):
+            if claim.principal != principal and not self._may_take_over(token, stream_id, None):
                 raise CondellError(conflict, "stream is held by another principal")
             return claim
+
+    def busy(self) -> bool:
+        """Whether a render order is live; an expired lease is released first."""
+        with self.lock:
+            self.expire()
+            return self.claim is not None
 
     def get(self, token: str, stream_id: str) -> dict[str, object] | None:
         with self.lock:
@@ -319,6 +348,12 @@ class RenderEngine:
             "leaseExpiresAt": expires,
             "outputs": outputs,
         }
+
+
+def output_hosts_from_environ(environ: Mapping[str, str]) -> frozenset[str] | None:
+    """Rule 6: the output hosts this service may publish to (CONDELL_OUTPUT_HOSTS, comma separated); None is no guard."""
+    hosts = frozenset(part.strip().lower() for part in environ.get("CONDELL_OUTPUT_HOSTS", "").split(",") if part.strip())
+    return hosts or None
 
 
 def redact(text: str, keys: list[str]) -> str:

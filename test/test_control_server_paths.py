@@ -313,6 +313,17 @@ class LifecyclePathTests(unittest.TestCase):
         self.pipeline.is_ready = False
         self.assertFalse(self.manager._wait_ready())
 
+    def test_a_start_is_refused_while_a_render_order_is_live(self):
+        render = mock.Mock()
+        render.busy.return_value = True
+        with mock.patch.object(control, "RENDER", render):
+            status, payload = self.manager.command("start", "render-live", 4, selection())
+        self.assertEqual((status, payload["error"]), (409, "a render order is live"))
+        self.assertEqual(self.manager.state.get("transition"), None)
+        render.busy.return_value = False
+        with mock.patch.object(control, "RENDER", render):
+            self.assertFalse(control.render_busy())
+
     def test_commands_refused_before_any_side_effect(self):
         self.manager.state["transition"] = "starting"
         status, payload = self.manager.command("start", "busy", 1, selection())

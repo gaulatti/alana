@@ -1,0 +1,26 @@
+// Authorizer contract that condell services call. Pompeii serves this same
+// service; this file is a vendored copy of the shape named in gaulatti/condell#1
+// (#1-2). Field names come from the issue text. The field numbers were chosen
+// here because the issue does not state them: they must be checked against
+// Pompeii's backend/src/proto/authorization.proto before any cross-repo use.
+syntax = "proto3";
+package pompeii.authorization.v1;
+
+service AuthorizationService {
+  rpc Authorize(AuthorizeRequest) returns (AuthorizeResponse);
+}
+
+message AuthorizeRequest {
+  string bearer_token = 1;
+  string permission = 2;
+  string team_id = 3;
+}
+
+message AuthorizeResponse {
+  bool authenticated = 1;
+  bool allowed = 2;
+  string reason = 3;
+  string principal_id = 4;
+  repeated string roles = 5;
+  repeated string effective_permissions = 6;
+}

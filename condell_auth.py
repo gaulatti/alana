@@ -2,7 +2,8 @@
 
 The principal is the ``principal_id`` of the decision (an opaque PAT has no issuer
 claims). Decisions are cached for at most 30 seconds, keyed by token hash and
-permission. This module performs no I/O: the Authorizer and the clock are injected.
+permission. The clock is injected; the only I/O is the gRPC call a GrpcAuthorizer
+makes through its injected stub.
 """
 
 from __future__ import annotations
@@ -12,6 +13,10 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
+
+import grpc
+
+import condell_proto
 
 DECISION_TTL_SECONDS = 30.0
 
@@ -99,3 +104,40 @@ def load_vectors(path: Path) -> dict[str, object]:
     if document.get("version") != "condell-pat-vectors/1":
         raise ValueError("unsupported vector version")
     return document
+
+
+class GrpcAuthorizer:
+    """Pompeii's ``Authorize`` (or any Authorizer with that gRPC shape), called through an injected stub.
+
+    A transport failure is ``AuthorizerUnavailable``: the caller fails closed and nothing is cached.
+    """
+
+    def __init__(self, stub: object, timeout: float = 5.0):
+        self.stub = stub
+        self.timeout = timeout
+
+    def authorize(self, token: str, permission: str) -> Decision:
+        request = condell_proto.authorization_pb2.AuthorizeRequest(bearer_token=token, permission=permission)
+        try:
+            reply = self.stub.Authorize(request, timeout=self.timeout)  # type: ignore[attr-defined]
+        except grpc.RpcError:
+            raise AuthorizerUnavailable("authorizer call failed") from None
+        return Decision(reply.authenticated, reply.allowed, reply.reason, reply.principal_id)
+
+
+def authorizer_from_environ(
+    environ: Mapping[str, str],
+    *,
+    insecure: Callable[[str], object] = grpc.insecure_channel,
+    secure: Callable[[str, object], object] = grpc.secure_channel,
+    ssl_credentials: Callable[[], object] = grpc.ssl_channel_credentials,
+) -> Authorizer:
+    """The Authorizer named by CONDELL_AUTHORIZER_URL (host:port, grpc://, or grpcs://); unset fails closed."""
+    target = environ.get("CONDELL_AUTHORIZER_URL", "").strip()
+    if not target:
+        return UnavailableAuthorizer()
+    if target.startswith("grpcs://"):
+        channel = secure(target.removeprefix("grpcs://"), ssl_credentials())
+    else:
+        channel = insecure(target.removeprefix("grpc://"))
+    return GrpcAuthorizer(condell_proto.authorization_pb2_grpc.AuthorizationServiceStub(channel))  # type: ignore[return-value]

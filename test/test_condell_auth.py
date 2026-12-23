@@ -4,13 +4,16 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import grpc
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import condell_auth  # noqa: E402
 
-VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "condell-pat-vectors.json")
+VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "vectors" / "pat.json")
 
 
 class Clock:
@@ -83,6 +86,38 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(condell_auth.bearer_token(""), "")
         with self.assertRaises(condell_auth.AuthorizerUnavailable):
             condell_auth.UnavailableAuthorizer().authorize("t", "p")
+
+
+class GrpcAuthorizerTests(unittest.TestCase):
+    def test_the_authorize_call_maps_the_decision(self):
+        stub = mock.Mock()
+        stub.Authorize.return_value = mock.Mock(authenticated=True, allowed=True, reason="allowed",
+                                                principal_id="principal-x")
+        decision = condell_auth.GrpcAuthorizer(stub, timeout=2).authorize("tok", "condell:stream:apply")
+        self.assertEqual(decision, condell_auth.Decision(True, True, "allowed", "principal-x"))
+        request = stub.Authorize.call_args.args[0]
+        self.assertEqual((request.bearer_token, request.permission), ("tok", "condell:stream:apply"))
+        self.assertEqual(stub.Authorize.call_args.kwargs, {"timeout": 2})
+
+    def test_a_transport_failure_is_unavailable_and_fails_closed(self):
+        stub = mock.Mock()
+        stub.Authorize.side_effect = grpc.RpcError()
+        with self.assertRaises(condell_auth.AuthorizerUnavailable):
+            condell_auth.GrpcAuthorizer(stub).authorize("tok", "condell:stream:apply")
+
+    def test_the_environment_names_the_authorizer_and_its_transport(self):
+        insecure = mock.Mock(return_value=mock.Mock(name="plain-channel"))
+        secure = mock.Mock(return_value=mock.Mock(name="tls-channel"))
+        ssl = mock.Mock(return_value="creds")
+        factories = {"insecure": insecure, "secure": secure, "ssl_credentials": ssl}
+        self.assertIsInstance(condell_auth.authorizer_from_environ({}, **factories),
+                              condell_auth.UnavailableAuthorizer)
+        insecure.assert_not_called()
+        plain = condell_auth.authorizer_from_environ({"CONDELL_AUTHORIZER_URL": "grpc://auth.test:50051"}, **factories)
+        insecure.assert_called_once_with("auth.test:50051")
+        self.assertIsInstance(plain, condell_auth.GrpcAuthorizer)
+        condell_auth.authorizer_from_environ({"CONDELL_AUTHORIZER_URL": "grpcs://auth.test:443"}, **factories)
+        secure.assert_called_once_with("auth.test:443", "creds")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,4 @@
+# Generated protobuf and gRPC stubs (proto_gen/) are vendored output, not application code.
+[run]
+omit =
+    proto_gen/*

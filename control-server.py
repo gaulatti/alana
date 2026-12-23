@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 
 import audio_chain
 import condell_auth
+import condell_grpc
 import condell_render
 from alana_metrics import Metrics
 from recording import RecordingController
@@ -1331,6 +1332,9 @@ class LifecycleManager:
                 }
             if self.state.get("transition") in ("starting", "stopping"):
                 return 409, {**self.view(), "error": "a lifecycle transition is already active"}
+            # The pipeline and a render order share the one browser and encoder: never both at once.
+            if action == "start" and render_busy():
+                return 409, {**self.view(), "error": "a render order is live"}
 
             if action == "start":
                 if destination_selection is None or destination is None:
@@ -1886,6 +1890,8 @@ class SubprocessRender:
 CONDELL_PREFIX = "/condell/v1/"
 CONDELL_STREAMS = CONDELL_PREFIX + "streams"
 RENDER: condell_render.RenderEngine | None = None
+# The gRPC StreamControl server; None unless CONDELL_GRPC_ADDRESS is set (condell_grpc).
+GRPC_SERVER: object | None = None
 
 
 def render_engine() -> condell_render.RenderEngine:
@@ -1894,14 +1900,19 @@ def render_engine() -> condell_render.RenderEngine:
     return RENDER
 
 
+def render_busy() -> bool:
+    return RENDER is not None and RENDER.busy()
+
+
 def build_render_engine() -> condell_render.RenderEngine:
-    # Without a configured Authorizer every action fails closed (503).
+    # Without a configured Authorizer (CONDELL_AUTHORIZER_URL) every action fails closed (503).
     return condell_render.RenderEngine(
-        condell_auth.CachedAuthorizer(condell_auth.UnavailableAuthorizer(), time.monotonic),
+        condell_auth.CachedAuthorizer(condell_auth.authorizer_from_environ(os.environ), time.monotonic),
         SubprocessRender,
         time.monotonic,
         time.time,
         blocked=lambda: manager().pipeline.running(),
+        output_hosts=condell_render.output_hosts_from_environ(os.environ),
     )
 
 
@@ -2433,7 +2444,7 @@ def expire_leases() -> None:
 
 
 def main() -> None:
-    global MANAGER, RECORDER, TAPE, MCP_ENDPOINT, OAUTH_PROXY, RENDER
+    global MANAGER, RECORDER, TAPE, MCP_ENDPOINT, OAUTH_PROXY, RENDER, GRPC_SERVER
     subprocess.run(["/usr/local/bin/validate-config.sh"], check=True)
     MANAGER = LifecycleManager(
         StateStore(),
@@ -2456,6 +2467,7 @@ def main() -> None:
     )
     manager().tape_active = TAPE.is_active
     RENDER = build_render_engine()
+    GRPC_SERVER = condell_grpc.serve_from_environ(render_engine(), os.environ)
     threading.Thread(target=expire_leases, daemon=True).start()
     # Without a Pompeii client every MCP decision is undecidable (503), and the sign-in
     # proxy has no Cognito seams, so both fail closed until the owner items are settled.
@@ -2474,6 +2486,7 @@ def main() -> None:
         pass
     finally:
         manager().closed.set()
+        condell_grpc.stop_server(GRPC_SERVER)
         render_engine().expire_all() if RENDER is not None else None
         recorder().close()
         manager().pipeline.stop()

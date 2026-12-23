@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 import condell_auth  # noqa: E402
 import condell_render as cr  # noqa: E402
 
-VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "condell-pat-vectors.json")
+VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "vectors" / "pat.json")
 CTRL, OTHER, OP, OBS = "fixture-pat-controller", "fixture-pat-other", "fixture-pat-operator", "fixture-pat-publish"
 KEY_A, KEY_B = "pat-secret-croccante-KEY", "pat-secret-copacabana-KEY"
 
@@ -274,6 +274,41 @@ class GateTests(unittest.TestCase):
         before = copy.deepcopy(source)
         cr.launcher_environment(source)
         self.assertEqual(source, before)
+
+
+class RenderGuardTests(EngineCase):
+    def test_output_hosts_come_from_the_environment(self):
+        self.assertIsNone(cr.output_hosts_from_environ({}))
+        self.assertEqual(cr.output_hosts_from_environ({"CONDELL_OUTPUT_HOSTS": " A.test, b.test ,"}),
+                         frozenset({"a.test", "b.test"}))
+
+    def test_an_output_host_outside_the_configured_set_is_refused(self):
+        self.engine.output_hosts = frozenset({"croccante.test"})
+        error = self.reason(self.engine.apply, CTRL, "s1", order())
+        self.assertEqual((error.reason, error.status), ("permission-denied", 403))
+        self.assertEqual(self.handles, [])
+        self.engine.output_hosts = frozenset({"croccante.test", "copacabana.test"})
+        self.engine.apply(CTRL, "s1", order())
+        self.assertEqual(len(self.handles), 1)
+
+    def test_busy_reflects_a_live_claim_and_releases_an_expired_one(self):
+        self.assertFalse(self.engine.busy())
+        self.engine.apply(CTRL, "s1", order(lease=30))
+        self.assertTrue(self.engine.busy())
+        self.clock.now += 31
+        self.assertFalse(self.engine.busy())
+        self.assertTrue(self.handles[0].stopped)
+
+    def test_a_refusal_names_the_principal_the_authorizer_gave(self):
+        error = self.reason(self.engine.apply, OBS, "s1", order())
+        self.assertEqual((error.principal, error.reason), ("principal-obs", "permission-denied"))
+
+    def test_an_unavailable_authorizer_during_takeover_fails_closed(self):
+        self.engine.apply(CTRL, "s1", order())
+        self.authorizer.unavailable = True
+        error = self.reason(self.engine.apply, OTHER, "s1", order())
+        self.assertEqual(error.reason, "authorizer-unavailable")
+        self.assertFalse(self.handles[0].stopped)
 
 
 if __name__ == "__main__":

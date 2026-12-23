@@ -20,7 +20,7 @@ import condell_auth  # noqa: E402
 import condell_render  # noqa: E402
 
 control = fixtures.control
-VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "condell-pat-vectors.json")
+VECTORS = condell_auth.load_vectors(ROOT / "test" / "fixtures" / "vectors" / "pat.json")
 KEY = "pat-secret-route-KEY"
 
 
