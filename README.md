@@ -691,8 +691,8 @@ card, GPU encoder or CDN path has been measured.
 
 Production runs on the Helix cluster in namespace `alana` (alana#46). `deploy/k8s/` holds a
 kustomize base and the `helix` overlay, which alone sets the v1 program
-(`PROGRAM_ID=modoitaliano.tv`) and its hardcoded source page. After a green `Alana CI` run
-on `main`, `.github/workflows/deploy.yml` builds and pushes the image to GHCR, then on the
+(`PROGRAM_ID=modoitaliano.tv`) and its hardcoded source page. On a push to
+`main`, `.github/workflows/deploy.yml` builds and pushes the image to GHCR, then on the
 `helix-deploy` runner pins the overlay to the image digest, applies it and waits for the
 rollout. It defers while Alana is on air. See [docs/kubernetes.md](docs/kubernetes.md).
 
