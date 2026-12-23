@@ -92,7 +92,12 @@ the Deployment to zero first.
   is not checked yet.
 - Recording still encodes in software (`libx264` at `RECORDING_X264_PRESET`) while a Start or
   a tape runs, and shares the 3-CPU limit.
-- With a GPU encoder the live profile is unqualified (`GET .../live-profile` answers 404), so
-  no television filler can become ready on this runtime until NVENC is qualified.
+- **The legacy lifecycle cannot Start on this runtime yet.** `control-server.py` qualifies only
+  `libx264` (`QUALIFIED_ENCODERS`), so with `GPU_TYPE=NVIDIA` the live profile is unqualified
+  (`GET .../live-profile` answers 404), no television filler can become ready, and lifecycle
+  Start answers 409 `filler-not-ready`. A tape Start still runs, but sends no RTMP. On-air
+  rendering on Helix therefore needs either the condell render order (alana#45) or a
+  measured qualification of `h264_nvenc` in `control-server.py`; neither is part of this
+  deploy.
 - The image is pulled from GHCR without an image pull secret, so the `alana` package must be
   public.
