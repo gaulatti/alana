@@ -80,10 +80,12 @@ test('one Recreate replica with the pinned CPU, memory, GPU and /dev/shm', () =>
 
 test('Helix encodes with NVENC at 1080p30 and 6000k, and a missing GPU never falls back to the CPU', () => {
   for (const [name, value] of Object.entries({
-    GPU_TYPE: 'NVIDIA', ALLOW_SOFTWARE_FALLBACK: '0', NVIDIA_VISIBLE_DEVICES: 'all',
+    GPU_TYPE: 'NVIDIA', ALLOW_SOFTWARE_FALLBACK: '0',
     NVIDIA_DRIVER_CAPABILITIES: 'video,compute,utility', RESOLUTION: '1920x1080', FPS: '30',
     VIDEO_BITRATE: '6000k', LIVEKIT_ENABLED: '0',
   })) assert.equal(effectiveEnv[name], value, name);
+  // The device plugin assigns the GPU; NVIDIA_VISIBLE_DEVICES=all would bypass that.
+  assert.equal(effectiveEnv.NVIDIA_VISIBLE_DEVICES, undefined);
   // The encoder choice is the overlay's alone.
   for (const name of ['GPU_TYPE', 'ALLOW_SOFTWARE_FALLBACK', 'VIDEO_ENCODER']) assert.equal(env(container.env)[name], undefined, name);
   // startup.sh maps GPU_TYPE=NVIDIA to h264_nvenc for every RTMP output.

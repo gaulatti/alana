@@ -39,7 +39,7 @@ The overlay encodes on Helix's RTX 4060 (owner, 2026-12-22), to spare the CPU:
   (`-preset p4 -tune ll`). The image needs no change: Debian bookworm's amd64 `ffmpeg` is built
   with `ffnvcodec` (Build-Depends `libffmpeg-nvenc-dev`) and loads the driver's
   `libnvidia-encode` at run time, which the NVIDIA runtime mounts for the `video` capability.
-- `NVIDIA_VISIBLE_DEVICES=all`, `NVIDIA_DRIVER_CAPABILITIES=video,compute,utility`.
+- `NVIDIA_DRIVER_CAPABILITIES=video,compute,utility`. `NVIDIA_VISIBLE_DEVICES` is left to the device plugin, which sets it to the GPU it assigned.
 - `ALLOW_SOFTWARE_FALLBACK=0`: without a working GPU the encoder fails and restarts with
   backoff instead of falling back to `libx264` on the CPU.
 - CPU request 1500m, limit 3; memory 4Gi (request and limit).

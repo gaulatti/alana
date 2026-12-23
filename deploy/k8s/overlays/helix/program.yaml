@@ -36,8 +36,6 @@ spec:
               value: NVIDIA
             - name: ALLOW_SOFTWARE_FALLBACK
               value: "0"
-            - name: NVIDIA_VISIBLE_DEVICES
-              value: all
             - name: NVIDIA_DRIVER_CAPABILITIES
               value: video,compute,utility
           resources:
