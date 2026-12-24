@@ -21,9 +21,11 @@ pinned chain contract (Helix, v1):
 | `overlays/helix/program.yaml` | The Helix program: `PROGRAM_ID=modoitaliano.tv`, `CHANNEL_BROWSER_URL`, `RTMP_OUTPUTS=rtmp://192.168.0.99:31935/ingest/modoitaliano.tv` and `CROCCANTE_CONTROL_URL=http://192.168.0.99:31951`. The encoder: NVENC on the RTX 4060 (see below). |
 | `live_gate.py` | The deploy's on-air check, run inside the live container. |
 
-The tokens are mounted as files at `/run/secrets/alana-control-token` and
-`/run/secrets/croccante-control-token`, the paths `docker-compose.yml` uses. No secret value is
-in git.
+The tokens are mounted as files at `/etc/alana/secrets/alana-control-token` and
+`/etc/alana/secrets/croccante-control-token`, and `ALANA_CONTROL_TOKEN_FILE` and
+`CROCCANTE_CONTROL_TOKEN_FILE` point there. Not `/run/secrets` as in `docker-compose.yml`: CRI-O
+on Helix mounts its own empty `/run/secrets` (Fedora's containers `mounts.conf`), which hides
+any volume mounted there. No secret value is in git.
 
 The hardcoded source lives only in `overlays/helix/program.yaml`. When render orders carry
 the source (alana#45), deleting `CHANNEL_BROWSER_URL` and `PROGRAM_ID` there is the switch.

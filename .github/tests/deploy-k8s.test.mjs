@@ -133,11 +133,13 @@ test('both tokens come from aws-sm and mount at the docker-compose.yml paths', (
   const files = tokens.projected.sources.map(source =>
     [`${mount.mountPath}/${source.secret.items[0].path}`, source.secret.name, source.secret.items[0].key]);
   assert.deepEqual(files, [
-    [composeEnv.ALANA_CONTROL_TOKEN_FILE, 'alana-control-token', 'token'],
-    [composeEnv.CROCCANTE_CONTROL_TOKEN_FILE, 'croccante-control-token', 'token'],
+    [effectiveEnv.ALANA_CONTROL_TOKEN_FILE, 'alana-control-token', 'token'],
+    [effectiveEnv.CROCCANTE_CONTROL_TOKEN_FILE, 'croccante-control-token', 'token'],
   ]);
-  assert.equal(effectiveEnv.ALANA_CONTROL_TOKEN_FILE, '/run/secrets/alana-control-token');
-  assert.equal(effectiveEnv.CROCCANTE_CONTROL_TOKEN_FILE, '/run/secrets/croccante-control-token');
+  // CRI-O on Helix mounts its own empty /run/secrets over anything mounted there.
+  assert.equal(effectiveEnv.ALANA_CONTROL_TOKEN_FILE, '/etc/alana/secrets/alana-control-token');
+  assert.equal(effectiveEnv.CROCCANTE_CONTROL_TOKEN_FILE, '/etc/alana/secrets/croccante-control-token');
+  assert.ok(!mount.mountPath.startsWith('/run/secrets'));
 });
 
 test('the NetworkPolicy opens the chain ports and the condell ingress, nothing else in', () => {
