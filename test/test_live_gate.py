@@ -92,9 +92,20 @@ class LiveGateTests(unittest.TestCase):
         api = FakeControlApi({"v1/programs/a%2Fb/lifecycle": STOPPED, "v1/programs/a%2Fb/tape": IDLE_TAPE})
         self.assertEqual(live_gate.verdict({**self.environ, "PROGRAM_ID": "a/b"}, api), "idle")
 
-    def test_without_a_program_nothing_vouches_for_idleness(self):
+    def test_without_a_program_the_render_role_answers_from_the_process_table(self):
+        # alana#45: with no PROGRAM_ID, startup.sh runs only while a condell render order is on air.
         api = FakeControlApi({})
-        self.assertEqual(live_gate.verdict({**self.environ, "PROGRAM_ID": " "}, api), "unknown:no-program")
+        with tempfile.TemporaryDirectory() as root:
+            proc = Path(root)
+            (proc / "1").mkdir()
+            (proc / "1" / "cmdline").write_bytes(b"python3\0/usr/local/bin/control-server.py\0")
+            (proc / "self").mkdir()
+            (proc / "77").mkdir()  # a process that ended between the listing and the read
+            self.assertEqual(live_gate.verdict({**self.environ, "PROGRAM_ID": " "}, api, proc), "idle")
+            (proc / "42").mkdir()
+            (proc / "42" / "cmdline").write_bytes(b"/bin/bash\0/usr/local/bin/startup.sh\0")
+            self.assertEqual(live_gate.verdict({**self.environ, "PROGRAM_ID": ""}, api, proc), "live:render")
+            self.assertEqual(live_gate.verdict({}, api, proc / "missing"), "unknown:no-proc")
         self.assertEqual(api.requests, [])
 
     def test_a_missing_or_empty_token_refuses(self):
@@ -138,7 +149,7 @@ class LiveGateTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as exit_:
                 runpy.run_path(str(ROOT / "deploy" / "k8s" / "live_gate.py"), run_name="__main__")
         self.assertEqual(exit_.exception.code, 0)
-        self.assertEqual(output.getvalue(), "unknown:no-program\n")
+        self.assertIn(output.getvalue(), ("idle\n", "unknown:no-proc\n"))
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import re
 import threading
 from datetime import datetime, timezone
 from typing import Callable, Mapping
+from urllib.parse import quote
 
 from condell_auth import Authorizer, AuthorizerUnavailable
 
@@ -32,6 +33,7 @@ HTTP_STATUS = {
     "capacity": 429,
     "invalid-argument": 400,
     "authorizer-unavailable": 503,
+    "not-found": 404,
 }
 
 
@@ -126,7 +128,19 @@ def validate_order(stream_id: str, body: object) -> dict[str, object]:
     return {"generation": generation, "leaseSeconds": lease, "spec": spec, "outputs": targets}
 
 
-def launcher_environment(order: Mapping[str, object]) -> dict[str, str]:
+# A Pompeii personal access token: the key of a condell service's ingest. condell#1: a condell stream key is
+# `<streamId>?key=<PAT>`; the next hop admits the publisher by stream name and PAT.
+CONDELL_PAT_PREFIX = "pmp_pat_"
+
+
+def output_url(url: str, key: str, stream_id: str) -> str:
+    """The publish URL of one target: `<url>/<streamId>?key=<PAT>` for a condell PAT, `<url>/<key>` otherwise."""
+    if key.startswith(CONDELL_PAT_PREFIX) and stream_id:
+        return f"{url}/{stream_id}?key={quote(key, safe='')}"
+    return f"{url}/{key}"
+
+
+def launcher_environment(order: Mapping[str, object], stream_id: str = "") -> dict[str, str]:
     """The startup.sh environment an order maps to. Carries keys: never log it."""
     spec = order["spec"]  # type: ignore[index]
     video = int(spec["videoKbps"])  # type: ignore[index]
@@ -138,7 +152,9 @@ def launcher_environment(order: Mapping[str, object]) -> dict[str, str]:
         "VIDEO_MAXRATE": f"{video}k",
         "VIDEO_BUFSIZE": f"{video * 2}k",
         "AUDIO_BITRATE": f"{spec['audioKbps']}k",  # type: ignore[index]
-        "RTMP_OUTPUTS": ",".join(f"{t['url']}/{t['key']}" for t in order["outputs"]),  # type: ignore[attr-defined]
+        "RTMP_OUTPUTS": ",".join(
+            output_url(t["url"], t["key"], stream_id) for t in order["outputs"]  # type: ignore[attr-defined]
+        ),
     }
 
 
@@ -240,7 +256,7 @@ class RenderEngine:
                         claim.expires = self.clock() + int(order["leaseSeconds"])  # type: ignore[call-overload]
                         return self._status(claim)
                 self._release()
-            handle = self.launcher(launcher_environment(order))
+            handle = self.launcher(launcher_environment(order, stream_id))
             self.claim = Claim(stream_id, principal, order, handle, self.clock() + int(order["leaseSeconds"]))  # type: ignore[call-overload]
             return self._status(self.claim)
 

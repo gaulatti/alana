@@ -1894,15 +1894,42 @@ def render_engine() -> condell_render.RenderEngine:
     return RENDER
 
 
+def condell_authorizer() -> object:
+    """Pompeii's Authorize when CONDELL_AUTHORIZER_URL is set; otherwise every action fails closed (503)."""
+    if not os.environ.get("CONDELL_AUTHORIZER_URL", "").strip():
+        return condell_auth.UnavailableAuthorizer()
+    import condell_grpc
+
+    return condell_grpc.authorizer_from_environment()
+
+
 def build_render_engine() -> condell_render.RenderEngine:
-    # Without a configured Authorizer every action fails closed (503).
     return condell_render.RenderEngine(
-        condell_auth.CachedAuthorizer(condell_auth.UnavailableAuthorizer(), time.monotonic),
+        condell_auth.CachedAuthorizer(condell_authorizer(), time.monotonic),
         SubprocessRender,
         time.monotonic,
         time.time,
         blocked=lambda: manager().pipeline.running(),
     )
+
+
+def serve_condell() -> object | None:
+    """condell.v1.StreamControl over gRPC (alana#45-6). A failure is logged; the HTTP API keeps serving."""
+    bind = os.environ.get("CONDELL_GRPC_BIND", "0.0.0.0:50051").strip()
+    try:
+        import condell_grpc
+
+        service = condell_grpc.StreamControlService(
+            render_engine(),
+            condell_grpc.SecretsManagerKeys(),
+            os.environ.get("ALANA_BUILD_VERSION", "development"),
+        )
+        server = condell_grpc.serve(service, bind)
+    except (ImportError, OSError) as error:
+        print(f"[control] condell StreamControl unavailable: {type(error).__name__}: {error}", flush=True)
+        return None
+    print(f"[control] condell StreamControl listening on {bind}", flush=True)
+    return server
 
 
 def manager() -> LifecycleManager:
@@ -2457,6 +2484,7 @@ def main() -> None:
     manager().tape_active = TAPE.is_active
     RENDER = build_render_engine()
     threading.Thread(target=expire_leases, daemon=True).start()
+    serve_condell()
     # Without a Pompeii client every MCP decision is undecidable (503), and the sign-in
     # proxy has no Cognito seams, so both fail closed until the owner items are settled.
     # Without the modules or the mcp SDK in the image, both are absent and answer 503.
