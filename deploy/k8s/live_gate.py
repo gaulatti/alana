@@ -6,7 +6,8 @@ pod's own PROGRAM_ID and bearer token, so the token never leaves the pod.
 
 It prints exactly one line and always exits 0:
 - ``idle``: the lifecycle is stopped and no tape runs; replacing the pod is safe;
-- ``live:lifecycle`` or ``live:tape``: a session is on air; the deploy defers;
+- ``live:lifecycle``, ``live:tape`` or ``live:render``: a session is on air; the deploy defers
+  (without PROGRAM_ID, the render role: startup.sh runs only while a render order is on air);
 - ``unknown:<reason>``: the answer could not be read; the deploy refuses.
 """
 
@@ -28,11 +29,26 @@ def _get(opener: Callable, port: str, token: str, path: str) -> object:
         return json.load(response)
 
 
-def verdict(environ: Mapping[str, str], opener: Callable = urlopen) -> str:
+def render_verdict(proc: Path = Path("/proc")) -> str:
+    """Render role (no PROGRAM_ID, alana#45): startup.sh runs only while a condell render order is on air."""
+    try:
+        entries = [entry for entry in proc.iterdir() if entry.name.isdigit()]
+    except OSError:
+        return "unknown:no-proc"
+    for entry in entries:
+        try:
+            command = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"startup.sh" in command:
+            return "live:render"
+    return "idle"
+
+
+def verdict(environ: Mapping[str, str], opener: Callable = urlopen, proc: Path = Path("/proc")) -> str:
     program = environ.get("PROGRAM_ID", "").strip()
     if not program:
-        # Without a program the lifecycle API is off and nothing here can vouch for idleness.
-        return "unknown:no-program"
+        return render_verdict(proc)
     try:
         token = Path(environ.get("ALANA_CONTROL_TOKEN_FILE", "/run/secrets/alana-control-token")).read_text().strip()
     except OSError:
