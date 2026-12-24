@@ -61,6 +61,33 @@ class SubprocessRenderTests(unittest.TestCase):
             targets = render.targets()
         self.assertEqual(targets[1], {"running": False, "progressing": False, "code": 1})
 
+    def test_a_slot_reads_and_clears_only_its_own_files(self):
+        env = {**ENV, "ALANA_SLOT": "1", "ALANA_SLOT_DIR": "/tmp/alana-slot-1"}
+        process = mock.Mock(pid=4321)
+        removed = []
+        with mock.patch.object(control.subprocess, "Popen", return_value=process) as popen, \
+                mock.patch.object(Path, "unlink", autospec=True, side_effect=lambda p, **_: removed.append(str(p))):
+            render = control.SubprocessRender(env)
+        self.assertEqual(removed, ["/tmp/alana-slot-1/rtmp-exit-1.txt", "/tmp/alana-slot-1/rtmp-exit-2.txt"])
+        self.assertEqual(popen.call_args.kwargs["env"]["ALANA_SLOT_DIR"], "/tmp/alana-slot-1")
+        process.poll.return_value = None
+        seen = []
+        alive = lambda path: seen.append(str(path)) or True  # noqa: E731
+        exits = {"/tmp/alana-slot-1/rtmp-exit-1.txt": "", "/tmp/alana-slot-1/rtmp-exit-2.txt": "3"}
+        with mock.patch.object(control, "pid_alive", side_effect=alive), \
+                mock.patch.object(control.SubprocessPipeline, "_progress_file",
+                                  side_effect=lambda path: seen.append(str(path)) or True), \
+                mock.patch.object(control, "read_text", side_effect=lambda path: exits[str(path)]):
+            self.assertTrue(render.ready())
+            targets = render.targets()
+        self.assertEqual(targets[2]["code"], 3)
+        self.assertTrue(seen)
+        self.assertTrue(all(path.startswith("/tmp/alana-slot-1/") for path in seen), seen)
+
+    def test_the_default_slot_keeps_the_single_render_paths(self):
+        render, _, _, _ = make_render()
+        self.assertEqual(render.slot_dir, Path("/tmp"))
+
     def test_stop_is_a_noop_when_already_exited(self):
         render, process, _, _ = make_render()
         process.poll.return_value = 0

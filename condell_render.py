@@ -1,4 +1,9 @@
-"""Condell v1 render role: one stateless web-source render driven by an order.
+"""Condell v1 render role: stateless web-source renders driven by orders, one per stream.
+
+Up to ``max_streams`` streams render at once (ALANA_MAX_STREAMS), each in its own slot:
+its own Xvfb display, PulseAudio sink, DevTools port, fan-out ports and state directory
+(``slot_environment``). Slot 0 keeps the single-render values, which the legacy lifecycle
+pipeline also uses.
 
 Holder, lease and fencing live here, in memory. The launcher (a wrapper of
 startup.sh), the clock and the Authorizer are injected. Keys never leave this
@@ -7,6 +12,7 @@ module except through the launcher environment.
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 from datetime import datetime, timezone
@@ -128,6 +134,34 @@ def validate_order(stream_id: str, body: object) -> dict[str, object]:
     return {"generation": generation, "leaseSeconds": lease, "spec": spec, "outputs": targets}
 
 
+# Slot 0 is the single-render layout of startup.sh; slot k > 0 moves every per-render resource.
+SLOT_DISPLAY_BASE = 98
+SLOT_DEVTOOLS_BASE = 9222
+SLOT_FANOUT_BASE = 23000
+SLOT_FANOUT_STRIDE = 100  # above MAX_OUTPUTS: one UDP port per output
+MAX_STREAMS_CEILING = 16
+
+
+def configured_max_streams(environ: Mapping[str, str] = os.environ) -> int:
+    """ALANA_MAX_STREAMS: how many renders run at once; 1 when unset or not a positive integer."""
+    text = (environ.get("ALANA_MAX_STREAMS") or "").strip()
+    if not text.isdigit() or int(text) < 1:
+        return 1
+    return min(int(text), MAX_STREAMS_CEILING)
+
+
+def slot_environment(slot: int) -> dict[str, str]:
+    """The startup.sh environment that isolates render slot ``slot``; slot 0 keeps today's values."""
+    return {
+        "ALANA_SLOT": str(slot),
+        "ALANA_SLOT_DIR": "/tmp" if slot == 0 else f"/tmp/alana-slot-{slot}",
+        "DISPLAY_NUM": f":{SLOT_DISPLAY_BASE + slot}",
+        "PULSE_SINK_NAME": "stream_out" if slot == 0 else f"stream_out_{slot}",
+        "CHROME_DEVTOOLS_PORT": str(SLOT_DEVTOOLS_BASE + slot),
+        "RTMP_FANOUT_BASE_PORT": str(SLOT_FANOUT_BASE + SLOT_FANOUT_STRIDE * slot),
+    }
+
+
 # A Pompeii personal access token: the key of a condell service's ingest. condell#1: a condell stream key is
 # `<streamId>?key=<PAT>`; the next hop admits the publisher by stream name and PAT.
 CONDELL_PAT_PREFIX = "pmp_pat_"
@@ -159,8 +193,11 @@ def launcher_environment(order: Mapping[str, object], stream_id: str = "") -> di
 
 
 class Claim:
-    def __init__(self, stream_id: str, principal: str, order: dict[str, object], handle: Handle, expires: float):
+    def __init__(
+        self, stream_id: str, principal: str, order: dict[str, object], handle: Handle, expires: float, slot: int = 0
+    ):
         self.stream_id = stream_id
+        self.slot = slot
         self.principal = principal
         self.order = order
         self.handle = handle
@@ -175,14 +212,20 @@ class RenderEngine:
         clock: Callable[[], float],
         wall_clock: Callable[[], float] | None = None,
         blocked: Callable[[], bool] = lambda: False,
+        max_streams: int = 1,
     ):
         self.authorizer = authorizer
         self.launcher = launcher
         self.clock = clock
         self.wall_clock = wall_clock or clock
         self.blocked = blocked
-        self.claim: Claim | None = None
+        self.max_streams = max(1, int(max_streams))
+        self.claims: dict[str, Claim] = {}
         self.lock = threading.RLock()
+
+    def _free_slot(self) -> int | None:
+        used = {claim.slot for claim in self.claims.values()}
+        return next((slot for slot in range(self.max_streams) if slot not in used), None)
 
     # -- authorization -------------------------------------------------
     def _authorize(self, token: str, permission: str) -> str:
@@ -208,18 +251,19 @@ class RenderEngine:
     # -- lease ---------------------------------------------------------
     def expire(self) -> None:
         with self.lock:
-            claim = self.claim
-            if claim is not None and self.clock() >= claim.expires:
-                self._release()
+            now = self.clock()
+            for claim in [c for c in self.claims.values() if now >= c.expires]:
+                self._release(claim)
 
     def expire_all(self) -> None:
         with self.lock:
-            self._release()
+            for claim in list(self.claims.values()):
+                self._release(claim)
 
-    def _release(self) -> None:
-        claim, self.claim = self.claim, None
-        if claim is not None:
-            claim.handle.stop()
+    def _release(self, claim: Claim) -> None:
+        if self.claims.get(claim.stream_id) is claim:
+            del self.claims[claim.stream_id]
+        claim.handle.stop()
 
     # -- contract ------------------------------------------------------
     def capabilities(self) -> dict[str, object]:
@@ -227,7 +271,7 @@ class RenderEngine:
             "contract": CONTRACT,
             "roles": ["render"],
             "serviceName": "alana",
-            "maxStreams": 1,
+            "maxStreams": self.max_streams,
             "outputSchemes": list(OUTPUT_SCHEMES),
             "sourceKinds": ["web"],
         }
@@ -237,9 +281,9 @@ class RenderEngine:
         order = validate_order(stream_id, body)
         with self.lock:
             self.expire()
-            claim = self.claim
-            if claim is not None and claim.stream_id != stream_id:
-                raise CondellError("capacity", "a render is already live")
+            claim = self.claims.get(stream_id)
+            if claim is None and len(self.claims) >= self.max_streams:
+                raise CondellError("capacity", f"{self.max_streams} of {self.max_streams} renders are live")
             if claim is None and self.blocked():
                 raise CondellError("capacity", "the lifecycle pipeline is running")
             if claim is not None:
@@ -255,10 +299,14 @@ class RenderEngine:
                             raise CondellError("generation-conflict", "same generation with a different order")
                         claim.expires = self.clock() + int(order["leaseSeconds"])  # type: ignore[call-overload]
                         return self._status(claim)
-                self._release()
-            handle = self.launcher(launcher_environment(order, stream_id))
-            self.claim = Claim(stream_id, principal, order, handle, self.clock() + int(order["leaseSeconds"]))  # type: ignore[call-overload]
-            return self._status(self.claim)
+                self._release(claim)
+            slot = self._free_slot()
+            if slot is None:  # unreachable: a free slot exists below max_streams
+                raise CondellError("capacity", "no free render slot")
+            handle = self.launcher({**launcher_environment(order, stream_id), **slot_environment(slot)})
+            claim = Claim(stream_id, principal, order, handle, self.clock() + int(order["leaseSeconds"]), slot)  # type: ignore[call-overload]
+            self.claims[stream_id] = claim
+            return self._status(claim)
 
     def _visible(
         self, token: str, stream_id: str, permission: str, conflict: str = "permission-denied"
@@ -266,8 +314,8 @@ class RenderEngine:
         principal = self._authorize(token, permission)
         with self.lock:
             self.expire()
-            claim = self.claim
-            if claim is None or claim.stream_id != stream_id:
+            claim = self.claims.get(stream_id)
+            if claim is None:
                 return None
             if claim.principal != principal and not self._may_take_over(token):
                 raise CondellError(conflict, "stream is held by another principal")
@@ -284,9 +332,13 @@ class RenderEngine:
             self._authorize(token, ADMIN)
         with self.lock:
             self.expire()
-            claim = self.claim
-            visible = claim is not None and (all_holders or claim.principal == principal)
-            return {"streams": [self._status(claim)] if visible and claim else []}
+            return {
+                "streams": [
+                    self._status(claim)
+                    for claim in sorted(self.claims.values(), key=lambda c: c.stream_id)
+                    if all_holders or claim.principal == principal
+                ]
+            }
 
     def stop(self, token: str, stream_id: str, generation: object) -> dict[str, object]:
         self._authorize(token, STOP)
@@ -297,7 +349,7 @@ class RenderEngine:
                 return {"streamId": stream_id, "state": "EXPIRED"}
             if generation < int(claim.order["generation"]):  # type: ignore[call-overload]
                 raise CondellError("stale-generation", "generation is lower than the current one")
-            self._release()
+            self._release(claim)
             return {"streamId": stream_id, "generation": generation, "state": "EXPIRED"}
 
     # -- status --------------------------------------------------------

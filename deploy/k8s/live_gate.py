@@ -30,7 +30,10 @@ def _get(opener: Callable, port: str, token: str, path: str) -> object:
 
 
 def render_verdict(proc: Path = Path("/proc")) -> str:
-    """Render role (no PROGRAM_ID, alana#45): startup.sh runs only while a condell render order is on air."""
+    """Render role (no PROGRAM_ID, alana#45): one startup.sh per render slot runs while its order is on air.
+
+    With ALANA_MAX_STREAMS > 1 several run at once; any one of them makes the pod live.
+    """
     try:
         entries = [entry for entry in proc.iterdir() if entry.name.isdigit()]
     except OSError:

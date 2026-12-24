@@ -13,6 +13,12 @@
 # provide the GPU and the driver libraries. ALLOW_SOFTWARE_FALLBACK=0: a missing GPU fails loudly
 # instead of falling back to libx264 on the CPU.
 #
+# Concurrency (2026-12-24): each Alcántara program that opts in to broadcasting sends its own render
+# order, and ALANA_MAX_STREAMS=2 renders two at once, each in its own slot (display, sink, DevTools
+# port, /tmp/alana-slot-<k>). The RTX 4060 runs both NVENC sessions. One 1080p30 slot measured
+# ~1.5 cores and ~1.8 GiB on Helix (24 cores, 19 allocatable, ~3 requested by everything else), so
+# the pod requests 3.5 cores and 8 GiB and may burst to 6 cores.
+#
 # CROCCANTE_CONTROL_URL is Croccante's condell NodePort (31951); validate-config.sh still requires it.
 apiVersion: apps/v1
 kind: Deployment
@@ -35,6 +41,8 @@ spec:
               value: /etc/alana/aws/credentials
             - name: CROCCANTE_CONTROL_URL
               value: http://192.168.0.99:31951
+            - name: ALANA_MAX_STREAMS
+              value: "2"
             - name: GPU_TYPE
               value: NVIDIA
             - name: ALLOW_SOFTWARE_FALLBACK
@@ -54,12 +62,12 @@ spec:
               readOnly: true
           resources:
             requests:
-              cpu: 1500m
-              memory: 4Gi
+              cpu: 3500m
+              memory: 8Gi
               nvidia.com/gpu: 1
             limits:
-              cpu: "3"
-              memory: 4Gi
+              cpu: "6"
+              memory: 8Gi
               nvidia.com/gpu: 1
       volumes:
         - name: aws

@@ -17,6 +17,9 @@ alive_from_file() {
     kill -0 "${pid}" 2>/dev/null
 }
 
+# The lifecycle pipeline always runs in render slot 0, whose files are /tmp/*. Condell renders in
+# other slots (ALANA_MAX_STREAMS, /tmp/alana-slot-<k>/) are deliberately not read here: their
+# health is each order's Get/Watch state, and an unready pod would also cut their control plane.
 alive_from_file /tmp/channel-browser.pid
 
 shopt -s nullglob

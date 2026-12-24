@@ -106,6 +106,21 @@ class LiveGateTests(unittest.TestCase):
             (proc / "42" / "cmdline").write_bytes(b"/bin/bash\0/usr/local/bin/startup.sh\0")
             self.assertEqual(live_gate.verdict({**self.environ, "PROGRAM_ID": ""}, api, proc), "live:render")
             self.assertEqual(live_gate.verdict({}, api, proc / "missing"), "unknown:no-proc")
+
+    def test_any_render_slot_on_air_is_live(self):
+        # ALANA_MAX_STREAMS > 1: one startup.sh per slot; the pod stays live until the last one ends.
+        api = FakeControlApi({})
+        with tempfile.TemporaryDirectory() as root:
+            proc = Path(root)
+            for pid in ("42", "43"):
+                (proc / pid).mkdir()
+                (proc / pid / "cmdline").write_bytes(b"/bin/bash\0/usr/local/bin/startup.sh\0")
+            self.assertEqual(live_gate.verdict({"PROGRAM_ID": ""}, api, proc), "live:render")
+            (proc / "42" / "cmdline").unlink()
+            (proc / "42").rmdir()
+            self.assertEqual(live_gate.verdict({"PROGRAM_ID": ""}, api, proc), "live:render")
+            (proc / "43" / "cmdline").write_bytes(b"python3\0/usr/local/bin/control-server.py\0")
+            self.assertEqual(live_gate.verdict({"PROGRAM_ID": ""}, api, proc), "idle")
         self.assertEqual(api.requests, [])
 
     def test_a_missing_or_empty_token_refuses(self):

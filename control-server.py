@@ -1841,12 +1841,17 @@ PUBLIC_UNAVAILABLE_RETRY_SECONDS = "5"
 
 
 class SubprocessRender:
-    """One startup.sh run for a render order; the environment carries the keys."""
+    """One startup.sh run for a render order; the environment carries the keys and the slot.
+
+    Every per-render file lives in the slot's directory (ALANA_SLOT_DIR, condell_render.slot_environment):
+    /tmp for slot 0, as before, and /tmp/alana-slot-<k> for slot k.
+    """
 
     def __init__(self, environment: Mapping[str, str]):
         self.count = len([v for v in environment["RTMP_OUTPUTS"].split(",") if v])
+        self.slot_dir = Path(environment.get("ALANA_SLOT_DIR") or "/tmp")
         for index in range(1, self.count + 1):
-            Path(f"/tmp/rtmp-exit-{index}.txt").unlink(missing_ok=True)
+            (self.slot_dir / f"rtmp-exit-{index}.txt").unlink(missing_ok=True)
         self.process = subprocess.Popen(
             ["/usr/local/bin/startup.sh"],
             start_new_session=True,
@@ -1854,17 +1859,17 @@ class SubprocessRender:
         )
 
     def ready(self) -> bool:
-        return self.process.poll() is None and pid_alive(Path("/tmp/channel-browser.pid"))
+        return self.process.poll() is None and pid_alive(self.slot_dir / "channel-browser.pid")
 
     def targets(self) -> dict[int, dict[str, object]]:
         result: dict[int, dict[str, object]] = {}
         for index in range(1, self.count + 1):
-            running = self.process.poll() is None and pid_alive(Path(f"/tmp/rtmp-{index}.pid"))
-            code_text = read_text(Path(f"/tmp/rtmp-exit-{index}.txt")).strip()
+            running = self.process.poll() is None and pid_alive(self.slot_dir / f"rtmp-{index}.pid")
+            code_text = read_text(self.slot_dir / f"rtmp-exit-{index}.txt").strip()
             result[index] = {
                 "running": running,
                 "progressing": running
-                and SubprocessPipeline._progress_file(Path(f"/tmp/rtmp-progress-{index}.txt")),
+                and SubprocessPipeline._progress_file(self.slot_dir / f"rtmp-progress-{index}.txt"),
                 "code": int(code_text) if code_text.isdigit() else None,
             }
         return result
@@ -1910,6 +1915,7 @@ def build_render_engine() -> condell_render.RenderEngine:
         time.monotonic,
         time.time,
         blocked=lambda: manager().pipeline.running(),
+        max_streams=condell_render.configured_max_streams(),
     )
 
 

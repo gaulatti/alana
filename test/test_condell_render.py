@@ -278,3 +278,89 @@ class GateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MultiStreamTests(EngineCase):
+    """ALANA_MAX_STREAMS > 1: one claim and one isolated render slot per stream."""
+
+    def setUp(self):
+        super().setUp()
+        self.engine.max_streams = 2
+
+    def test_max_streams_is_read_from_the_environment(self):
+        self.assertEqual(cr.configured_max_streams({}), 1)
+        self.assertEqual(cr.configured_max_streams({"ALANA_MAX_STREAMS": "2"}), 2)
+        for invalid in ("", "0", "-1", "two", "1.5"):
+            self.assertEqual(cr.configured_max_streams({"ALANA_MAX_STREAMS": invalid}), 1, invalid)
+        self.assertEqual(cr.configured_max_streams({"ALANA_MAX_STREAMS": "999"}), cr.MAX_STREAMS_CEILING)
+
+    def test_capabilities_advertise_max_streams(self):
+        self.assertEqual(self.engine.capabilities()["maxStreams"], 2)
+        engine = cr.RenderEngine(self.authorizer, lambda env: FakeHandle(env), self.clock, max_streams=3)
+        self.assertEqual(engine.capabilities()["maxStreams"], 3)
+
+    def test_admits_n_streams_and_refuses_the_next_with_capacity(self):
+        self.engine.apply(CTRL, "program-a", order())
+        self.engine.apply(CTRL, "program-b", order())
+        self.assertEqual(len(self.handles), 2)
+        self.assertEqual(self.reason(self.engine.apply, CTRL, "program-c", order()).reason, "capacity")
+        self.assertEqual(len(self.handles), 2)
+        self.assertFalse(any(h.stopped for h in self.handles))
+        # A held stream still renews at capacity.
+        self.engine.apply(CTRL, "program-a", order())
+        self.assertEqual(len(self.handles), 2)
+        listed = self.engine.list(CTRL)["streams"]
+        self.assertEqual([s["streamId"] for s in listed], ["program-a", "program-b"])
+
+    def test_a_freed_slot_admits_the_next_stream(self):
+        self.engine.apply(CTRL, "program-a", order())
+        self.engine.apply(CTRL, "program-b", order())
+        self.engine.stop(CTRL, "program-a", 1)
+        self.assertTrue(self.handles[0].stopped)
+        self.assertFalse(self.handles[1].stopped)
+        self.engine.apply(CTRL, "program-c", order())
+        self.assertEqual(self.handles[2].env["ALANA_SLOT"], "0")
+        self.assertIsNone(self.engine.get(CTRL, "program-a"))
+        self.assertEqual(self.engine.get(CTRL, "program-b")["streamId"], "program-b")
+
+    def test_leases_expire_per_stream(self):
+        self.engine.apply(CTRL, "program-a", order(lease=30))
+        self.engine.apply(CTRL, "program-b", order(lease=120))
+        self.clock.now += 60
+        self.engine.expire()
+        self.assertEqual([h.stopped for h in self.handles], [True, False])
+        self.assertEqual([s["streamId"] for s in self.engine.list(CTRL)["streams"]], ["program-b"])
+        self.engine.expire_all()
+        self.assertTrue(self.handles[1].stopped)
+
+    def test_slots_isolate_environment_and_paths(self):
+        self.engine.apply(CTRL, "program-a", order())
+        self.engine.apply(CTRL, "program-b", order())
+        first, second = (h.env for h in self.handles)
+        self.assertEqual(
+            {k: first[k] for k in cr.slot_environment(0)},
+            {"ALANA_SLOT": "0", "ALANA_SLOT_DIR": "/tmp", "DISPLAY_NUM": ":98", "PULSE_SINK_NAME": "stream_out",
+             "CHROME_DEVTOOLS_PORT": "9222", "RTMP_FANOUT_BASE_PORT": "23000"},
+        )
+        self.assertEqual(
+            {k: second[k] for k in cr.slot_environment(1)},
+            {"ALANA_SLOT": "1", "ALANA_SLOT_DIR": "/tmp/alana-slot-1", "DISPLAY_NUM": ":99",
+             "PULSE_SINK_NAME": "stream_out_1", "CHROME_DEVTOOLS_PORT": "9223", "RTMP_FANOUT_BASE_PORT": "23100"},
+        )
+        for key in cr.slot_environment(0):
+            self.assertNotEqual(first[key], second[key], key)
+        # Fan-out ports never overlap: each slot holds up to MAX_OUTPUTS ports above its base.
+        self.assertGreater(cr.SLOT_FANOUT_STRIDE, cr.MAX_OUTPUTS)
+        # The order's own environment is untouched by the slot.
+        self.assertEqual(first["RTMP_OUTPUTS"], second["RTMP_OUTPUTS"].replace("program-b", "program-a"))
+
+    def test_a_new_generation_keeps_one_slot_per_stream(self):
+        self.engine.apply(CTRL, "program-a", order())
+        self.engine.apply(CTRL, "program-b", order())
+        self.engine.apply(CTRL, "program-b", order(generation=2))
+        self.assertTrue(self.handles[1].stopped)
+        self.assertEqual(self.handles[2].env["ALANA_SLOT"], "1")
+
+    def test_the_lifecycle_gate_still_refuses_a_new_stream(self):
+        self.blocked = True
+        self.assertEqual(self.reason(self.engine.apply, CTRL, "program-a", order()).reason, "capacity")

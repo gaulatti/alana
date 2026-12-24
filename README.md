@@ -757,7 +757,9 @@ from an identity other than `github-actions[bot]`) for automatic repairs.
 
 ## Condell render role (stateless mode)
 
-The runtime can start with none of `PROGRAM_ID`, `CHANNEL_BROWSER_URL`, `RTMP_OUTPUTS` or `YOUTUBE_*`. It then idles and serves the condell v1 render role over HTTP/JSON on the control listener (`maxStreams: 1`, source kind `web`). The order is the only source of the page URL, resolution, fps, bitrates and targets.
+The runtime can start with none of `PROGRAM_ID`, `CHANNEL_BROWSER_URL`, `RTMP_OUTPUTS` or `YOUTUBE_*`. It then idles and serves the condell v1 render role over HTTP/JSON on the control listener (`maxStreams` = `ALANA_MAX_STREAMS`, default 1; source kind `web`). The order is the only source of the page URL, resolution, fps, bitrates and targets.
+
+Concurrent streams: with `ALANA_MAX_STREAMS=N` the runtime renders up to N streams at once (one order per `stream_id`) and refuses the next new stream with `capacity`. Each render gets a slot `k` with its own Xvfb display (`:98+k`), PulseAudio null sink (`stream_out`, then `stream_out_k`), Chromium DevTools port (`9222+k`, used only when `CHROME_EXTRA_FLAGS` asks for `--remote-debugging-port`), fan-out ports (`23000+100k`) and state directory (`/tmp`, then `/tmp/alana-slot-k/`). Slot 0 is the single-render layout, which the legacy lifecycle pipeline keeps using; a lifecycle run blocks new condell streams.
 
 | Route | Action | Permission |
 |---|---|---|
