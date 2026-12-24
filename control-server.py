@@ -1913,6 +1913,9 @@ def build_render_engine() -> condell_render.RenderEngine:
     )
 
 
+CONDELL_SERVER: object | None = None
+
+
 def serve_condell() -> object | None:
     """condell.v1.StreamControl over gRPC (alana#45-6). A failure is logged; the HTTP API keeps serving."""
     bind = os.environ.get("CONDELL_GRPC_BIND", "0.0.0.0:50051").strip()
@@ -2460,7 +2463,7 @@ def expire_leases() -> None:
 
 
 def main() -> None:
-    global MANAGER, RECORDER, TAPE, MCP_ENDPOINT, OAUTH_PROXY, RENDER
+    global MANAGER, RECORDER, TAPE, MCP_ENDPOINT, OAUTH_PROXY, RENDER, CONDELL_SERVER
     subprocess.run(["/usr/local/bin/validate-config.sh"], check=True)
     MANAGER = LifecycleManager(
         StateStore(),
@@ -2484,7 +2487,8 @@ def main() -> None:
     manager().tape_active = TAPE.is_active
     RENDER = build_render_engine()
     threading.Thread(target=expire_leases, daemon=True).start()
-    serve_condell()
+    # Held for the life of the process: grpcio stops a server that is garbage-collected.
+    CONDELL_SERVER = serve_condell()
     # Without a Pompeii client every MCP decision is undecidable (503), and the sign-in
     # proxy has no Cognito seams, so both fail closed until the owner items are settled.
     # Without the modules or the mcp SDK in the image, both are absent and answer 503.
