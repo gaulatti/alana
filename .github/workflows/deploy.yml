@@ -167,6 +167,10 @@ jobs:
             answer=$(kubectl -n alana exec -i "$pod" -c alana -- python3 - < deploy/k8s/live_gate.py 2>/dev/null || true)
             case "$answer" in
               idle) echo "$pod is not on air" ;;
+              # A condell render is covered downstream: while Alana is away, Croccante sends its test pattern to
+              # every output and Copacabana stays on air (owner, 2026-12-24). Alcántara re-sends the order to the
+              # new pod within a renewal (30 s). The legacy lifecycle and tape still defer.
+              live:render) echo "$pod is rendering a condell order; Croccante covers the gap, replacing it" ;;
               live:*) fail "deferred: Alana is live (${answer#live:} session on $pod); re-run after the broadcast" ;;
               *) fail "could not read whether $pod is on air (${answer:-no answer}); refusing to replace it" ;;
             esac
