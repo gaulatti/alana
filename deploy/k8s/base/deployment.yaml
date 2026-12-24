@@ -60,11 +60,12 @@ spec:
             # Below the 20Gi alana-state claim (15 GiB), with the default 1 GiB free floor.
             - name: RECORDING_QUOTA_BYTES
               value: "16106127360"
-            # The paths docker-compose.yml mounts its secrets at.
+            # Not /run/secrets: CRI-O on Helix mounts its own empty /run/secrets (Fedora's
+            # containers mounts.conf), which hides a volume mounted there.
             - name: ALANA_CONTROL_TOKEN_FILE
-              value: /run/secrets/alana-control-token
+              value: /etc/alana/secrets/alana-control-token
             - name: CROCCANTE_CONTROL_TOKEN_FILE
-              value: /run/secrets/croccante-control-token
+              value: /etc/alana/secrets/croccante-control-token
           # The image health check: healthy while explicitly stopped; while running it needs
           # the browser and every encoder alive. Readiness only, as in Compose: an unhealthy
           # renderer recovers through its own bounded restarts, not by losing the pod.
@@ -79,7 +80,7 @@ spec:
             - name: state
               mountPath: /var/lib/alana
             - name: tokens
-              mountPath: /run/secrets
+              mountPath: /etc/alana/secrets
               readOnly: true
             - name: dshm
               mountPath: /dev/shm
@@ -87,7 +88,7 @@ spec:
         - name: state
           persistentVolumeClaim:
             claimName: alana-state
-        # Both tokens as files at /run/secrets/<name>, the Compose secret layout.
+        # Both tokens as files at /etc/alana/secrets/<name> (Compose uses /run/secrets/<name>).
         - name: tokens
           projected:
             sources:
