@@ -67,9 +67,14 @@ test('the build pushes to GHCR and hands its digest to the deploy', () => {
   assert.equal(deploy.jobs.deploy.needs, 'build');
 });
 
-test('the deploy runs on helix-deploy in production and applies the overlay pinned by digest', () => {
+test('the deploy runs on a GitHub-hosted runner in production and applies the overlay pinned by digest', () => {
   const job = deploy.jobs.deploy;
-  assert.equal(job['runs-on'], 'helix-deploy');
+  // Never a designated self-hosted runner (owner rule): GitHub-hosted, tunnelled to Helix.
+  assert.equal(job['runs-on'], 'ubuntu-latest');
+  const tunnel = step('Open the SSH tunnel to Helix\'s API server');
+  assert.match(tunnel.run, /-L 127\.0\.0\.1:6443:192\.168\.0\.99:6443/);
+  assert.match(tunnel.run, /StrictHostKeyChecking=yes/);
+  assert.match(step('Write the production KUBECONFIG').run, /--server=https:\/\/127\.0\.0\.1:6443 --tls-server-name=192\.168\.0\.99/);
   assert.equal(job.environment, 'production');
   assert.equal(job.concurrency['cancel-in-progress'], false);
   const pin = step('Pin the helix overlay to the built image digest');
@@ -79,9 +84,11 @@ test('the deploy runs on helix-deploy in production and applies the overlay pinn
   assert.equal(step('Apply the helix overlay').run, 'kubectl apply -k deploy/k8s/overlays/helix');
   assert.equal(step('Wait for the rollout').run, 'kubectl -n alana rollout status deployment/alana --timeout=900s');
   assert.match(step('Write the production KUBECONFIG').run, /kubectl config use-context alana/);
-  assert.equal(step('Remove the KUBECONFIG file').if, 'always()');
+  assert.equal(step('Close the tunnel and remove the KUBECONFIG and key').if, 'always()');
   // The live-session gate comes before anything changes the cluster.
   const names = job.steps.map(s => s.name);
+  assert.ok(names.indexOf('Open the SSH tunnel to Helix\'s API server') < names.indexOf('Write the production KUBECONFIG'));
+  assert.ok(names.indexOf('Write the production KUBECONFIG') < names.indexOf('Defer while Alana is live'));
   assert.ok(names.indexOf('Defer while Alana is live') < names.indexOf('Pin the helix overlay to the built image digest'));
   assert.ok(names.indexOf('Pin the helix overlay to the built image digest') < names.indexOf('Apply the helix overlay'));
   assert.ok(names.indexOf('Apply the helix overlay') < names.indexOf('Wait for the rollout'));
