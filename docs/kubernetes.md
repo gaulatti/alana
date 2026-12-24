@@ -51,8 +51,10 @@ It doesn't wait on `Alana CI`, which is disabled (owner ruling 2026-12-21):
 
 1. **Build & push** (`ubuntu-latest`): builds the CI-verified commit for `linux/amd64` and
    pushes `ghcr.io/gaulatti/alana:latest` and `:<sha>`. The job outputs the image digest.
-2. **Deploy** (`helix-deploy`, environment `production`): writes the `KUBECONFIG` secret
-   (context `alana`), checks whether Alana is on air, pins the helix overlay to the digest
+2. **Deploy** (GitHub-hosted `ubuntu-latest`, environment `production`): opens an SSH tunnel
+   to Helix's API server (`192.168.0.99:6443`) with the tunnel-only key `HELIX_TUNNEL_KEY`
+   (secret) to `HELIX_TUNNEL_TARGET`, with the host key pinned in `HELIX_KNOWN_HOSTS` (both
+   variables), writes the `KUBECONFIG` secret (context `alana`) pointed at the tunnel, checks whether Alana is on air, pins the helix overlay to the digest
    with `kustomize edit set image`, runs `kubectl apply -k deploy/k8s/overlays/helix`, and
    waits for `kubectl rollout status deployment/alana` (15 minutes).
 
