@@ -39,6 +39,8 @@ spec:
               value: us-east-1
             - name: AWS_SHARED_CREDENTIALS_FILE
               value: /etc/alana/aws/credentials
+            - name: ALANA_PAGE_KEYS_FILE
+              value: /etc/alana/page-keys/keys.json
             - name: CROCCANTE_CONTROL_URL
               value: http://192.168.0.99:31951
             - name: ALANA_MAX_STREAMS
@@ -60,6 +62,9 @@ spec:
             - name: aws
               mountPath: /etc/alana/aws
               readOnly: true
+            - name: page-keys
+              mountPath: /etc/alana/page-keys
+              readOnly: true
           resources:
             requests:
               cpu: 3500m
@@ -73,3 +78,7 @@ spec:
         - name: aws
           secret:
             secretName: alana-aws-credentials
+        - name: page-keys
+          secret:
+            secretName: alana-renderer-keys
+            optional: true

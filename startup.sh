@@ -158,10 +158,23 @@ launch_browser() {
         extra_flags=(${CHROME_EXTRA_FLAGS//--remote-debugging-port=+([0-9])/--remote-debugging-port=${CHROME_DEVTOOLS_PORT}})
         flags+=("${extra_flags[@]}")
     fi
+    # A page with a renderer key (CHANNEL_BROWSER_KEY, an Alcántara program page: its guests on a call) is
+    # opened through an owner-only local file that redirects to `<url>#key=<key>`, so the key is never in
+    # Chromium's argv (/proc/<pid>/cmdline is world-readable). The page moves it to its session storage.
+    local target="${CHANNEL_BROWSER_URL}"
+    if [ -n "${CHANNEL_BROWSER_KEY:-}" ]; then
+        if (umask 077; python3 -c 'import json, os, sys
+target = os.environ["CHANNEL_BROWSER_URL"] + "#key=" + os.environ["CHANNEL_BROWSER_KEY"]
+sys.stdout.write("<!doctype html><meta charset=\"utf-8\"><script>location.replace(" + json.dumps(target).replace("<", "\\u003c") + ")</script>\n")' >"${SLOT_DIR}/open.html"); then
+            target="file://${SLOT_DIR}/open.html"
+        else
+            echo "[browser] the keyed page could not be prepared; opening it without its key" >&2
+        fi
+    fi
     # With no window manager Chromium opens at +10,+10 unless placed, which would
     # shift the captured page and lose its right and bottom edges (alana#41).
     # Chromium diagnostics can repeat a renderer URL that contains credentials.
-    env "${chrome_env[@]}" "${browser_binary}" "${flags[@]}" --window-position=0,0 --window-size="${WINDOW_SIZE/x/,}" --user-data-dir="${SLOT_DIR}/chrome-profile" "${CHANNEL_BROWSER_URL}" >/dev/null 2>&1 &
+    env "${chrome_env[@]}" "${browser_binary}" "${flags[@]}" --window-position=0,0 --window-size="${WINDOW_SIZE/x/,}" --user-data-dir="${SLOT_DIR}/chrome-profile" "${target}" >/dev/null 2>&1 &
     echo $! >"${BROWSER_PID_FILE}"
 }
 launch_browser

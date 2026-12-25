@@ -12,12 +12,13 @@ module except through the launcher environment.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
 from datetime import datetime, timezone
 from typing import Callable, Mapping
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 from condell_auth import Authorizer, AuthorizerUnavailable
 
@@ -174,11 +175,45 @@ def output_url(url: str, key: str, stream_id: str) -> str:
     return f"{url}/{key}"
 
 
+PAGE_KEY = re.compile(r"^alrk_[A-Za-z0-9_-]{16,128}$")
+DEFAULT_PAGE_KEY_ORIGIN = "https://alcantara.gaulatti.com"
+
+
+def page_key(url: str, environ: Mapping[str, str] | None = None) -> str:
+    """The renderer key of the Alcántara program page an order renders, or "" when it has none.
+
+    Alana is one of the machines that serve a program (alcantara docs/renderer-keys.md): with the program's key
+    its page joins the guests of a call. ALANA_PAGE_KEYS_FILE is a JSON object {"<programId>": "alrk_…"}; a key is
+    given only to `<ALANA_PAGE_KEY_ORIGIN>/program/<programId>`, never to another origin or path. Read on every
+    launch, so a rotated key is picked up by the next one. Never logged; any failure means no key.
+    """
+    environ = os.environ if environ is None else environ
+    path = environ.get("ALANA_PAGE_KEYS_FILE", "")
+    if not path:
+        return ""
+    origin = environ.get("ALANA_PAGE_KEY_ORIGIN", DEFAULT_PAGE_KEY_ORIGIN).rstrip("/")
+    try:
+        parts = urlsplit(url)
+        if f"{parts.scheme}://{parts.netloc}" != origin or parts.query or parts.fragment:
+            return ""
+        segments = parts.path.split("/")
+        if len(segments) != 3 or segments[1] != "program" or not segments[2]:
+            return ""
+        with open(path, encoding="utf-8") as handle:
+            keys = json.load(handle)
+        key = keys.get(unquote(segments[2]), "") if isinstance(keys, dict) else ""
+    except (OSError, ValueError):
+        return ""
+    return key if isinstance(key, str) and PAGE_KEY.match(key) else ""
+
+
 def launcher_environment(order: Mapping[str, object], stream_id: str = "") -> dict[str, str]:
     """The startup.sh environment an order maps to. Carries keys: never log it."""
     spec = order["spec"]  # type: ignore[index]
     video = int(spec["videoKbps"])  # type: ignore[index]
+    key = page_key(str(spec["url"]))  # type: ignore[index]
     return {
+        **({"CHANNEL_BROWSER_KEY": key} if key else {}),
         "CHANNEL_BROWSER_URL": str(spec["url"]),  # type: ignore[index]
         "RESOLUTION": f"{spec['width']}x{spec['height']}",  # type: ignore[index]
         "FPS": str(spec["fps"]),  # type: ignore[index]
