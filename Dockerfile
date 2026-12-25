@@ -1,3 +1,10 @@
+# The destination shim (condell v1: no key in a process argv), built against the runtime's glibc.
+FROM debian:bookworm-slim AS destination-shim-builder
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*
+COPY destination_url_shim.c /tmp/destination_url_shim.c
+RUN cc -shared -fPIC -O2 -Wall -Wextra -Werror \
+        -o /tmp/alana-destination-shim.so /tmp/destination_url_shim.c -ldl
+
 # Debian ships native Chromium builds for amd64 production hosts and arm64
 # developer machines. Native execution is required for realtime capture.
 FROM debian:bookworm-slim
@@ -86,6 +93,7 @@ RUN chmod +x /usr/local/bin/startup.sh /usr/local/bin/validate-config.sh /usr/lo
 # Expose Chrome DevTools remote debugging port
 EXPOSE 8080 9222
 
+COPY --from=destination-shim-builder /tmp/alana-destination-shim.so /usr/local/lib/alana-destination-shim.so
 HEALTHCHECK --interval=15s --timeout=5s --start-period=45s --retries=3 CMD ["/usr/local/bin/healthcheck.sh"]
 
 # The control server owns the publisher subprocess and its lifecycle.

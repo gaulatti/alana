@@ -263,8 +263,13 @@ program_encoder_supervisor() (
 
 rtmp_supervisor() (
     local index=$1 output=$2 selected_encoder=$3 backoff="${RESTART_BACKOFF}"
-    local pid_file progress rtmp_child rtmp_watcher started code duration
+    local pid_file progress rtmp_child rtmp_watcher started code duration placeholder
     pid_file="${SLOT_DIR}/rtmp-${index}.pid"; progress="${SLOT_DIR}/rtmp-progress-${index}.txt"
+    # condell v1: no key in a process argv (/proc/<pid>/cmdline is world-readable). ffmpeg gets a loopback
+    # placeholder; destination_url_shim.so swaps in ALANA_DESTINATION_URL, which lives only in ffmpeg's
+    # environment (readable by its owner and root), at libavformat's I/O boundary.
+    placeholder="rtmp://127.0.0.1:1/alana-destination/${index}"
+    export ALANA_DESTINATION_URL="${output}" LD_PRELOAD="${ALANA_DESTINATION_SHIM:-/usr/local/lib/alana-destination-shim.so}"
     trap 'kill "${rtmp_child:-}" "${rtmp_watcher:-}" 2>/dev/null || true; unlink "${pid_file}" 2>/dev/null || true' EXIT INT TERM
     while true; do
         if [ "${RTMP_FANOUT}" != 0 ]; then
@@ -274,7 +279,7 @@ rtmp_supervisor() (
             # (microseconds) ends the copy when the encoder stops sending.
             rtmp_command=(ffmpeg -hide_banner -loglevel quiet
                 -i "udp://127.0.0.1:$(fanout_port "${index}")?fifo_size=1000000&overrun_nonfatal=1&buffer_size=8388608&timeout=10000000"
-                -map 0:v:0 -map 0:a:0 -c copy -bsf:a aac_adtstoasc -f flv -progress "${progress}" "${output}")
+                -map 0:v:0 -map 0:a:0 -c copy -bsf:a aac_adtstoasc -f flv -progress "${progress}" "${placeholder}")
             "${rtmp_command[@]}" >/dev/null 2>&1 &
             rtmp_child=$!; echo "${rtmp_child}" >"${pid_file}"
             stall_watchdog "${rtmp_child}" "${progress}" "rtmp-${index}" & rtmp_watcher=$!
@@ -303,7 +308,7 @@ rtmp_supervisor() (
         rtmp_command=(ffmpeg -hide_banner -loglevel quiet -copyts -thread_queue_size 1024
             -f x11grab -draw_mouse "${DRAW_MOUSE}" -video_size "${RESOLUTION}" -framerate "${FPS}" -i "${DISPLAY_NUM}"
             -thread_queue_size 1024 -f pulse -i "${PULSE_SINK_NAME}.monitor" -map 0:v:0 "${AUDIO_IN[@]}" "${VIDEO_ARGS[@]}"
-            -c:a aac -b:a "${AUDIO_BITRATE}" -ar "${AUDIO_RATE}" -ac 2 -avoid_negative_ts make_zero -f flv -progress "${progress}" "${output}")
+            -c:a aac -b:a "${AUDIO_BITRATE}" -ar "${AUDIO_RATE}" -ac 2 -avoid_negative_ts make_zero -f flv -progress "${progress}" "${placeholder}")
         if [ "${ALANA_PROCESSED_AUDIO}" = off ]; then
             env PULSE_SERVER="$(get_pulse_socket)" LIBVA_DRIVER_NAME="${VAAPI_DRIVER}" "${rtmp_command[@]}" >/dev/null 2>&1 &
         else
