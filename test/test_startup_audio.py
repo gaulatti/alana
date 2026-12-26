@@ -26,11 +26,11 @@ printf '%s\n' "${line}" >>"${STUB_LOG}"
 case "${name}" in
     sleep) exec /bin/sleep 0.05 ;;
     pactl) [ "${1:-}" = info ] && echo "Server String: unix:/tmp/alana-stub-pulse" ;;
-    ffmpeg|chromium|Xvfb) exec /bin/sleep 60 ;;
+    ffmpeg|chromium|vglrun|Xvfb) exec /bin/sleep 60 ;;
 esac
 exit 0
 """
-STUBS = ("python3", "sleep", "pactl", "pulseaudio", "dbus-daemon", "Xvfb", "xdpyinfo", "curl", "chromium", "ffmpeg", "lk")
+STUBS = ("python3", "sleep", "pactl", "pulseaudio", "dbus-daemon", "Xvfb", "xdpyinfo", "curl", "chromium", "ffmpeg", "lk", "vglrun", "eglinfo")
 OUTPUTS = ("rtmp://relay.test/live/a", "rtmp://relay.test/live/b")
 
 
@@ -194,6 +194,36 @@ class StartupAudioTests(unittest.TestCase):
         self.wait_for(lambda seen: RAW_AUDIO_PROCESS_TREE <= set(seen))
         time.sleep(1.0)
         self.assertEqual(set(self.commands()), RAW_AUDIO_PROCESS_TREE)
+
+    CHROMIUM = next(c for c in RAW_AUDIO_PROCESS_TREE if c[0] == "chromium")
+    GPU_FLAGS = ("--use-gl=angle", "--use-angle=gl", "--ignore-gpu-blocklist", "--enable-gpu-rasterization", "--disable-gpu-sandbox")
+
+    def browser_launch(self, **settings: str) -> tuple[str, ...]:
+        self.start(ALANA_PROCESSED_AUDIO="off", **settings)
+        seen = self.wait_for(lambda seen: any("http://renderer.test/program" in c and c[0] in ("chromium", "vglrun") for c in seen))
+        return next(c for c in seen if "http://renderer.test/program" in c and c[0] in ("chromium", "vglrun"))
+
+    def test_gpu_drawing_runs_chromium_through_virtualgl(self):
+        launch = self.browser_launch(CHROME_GPU_RENDER="virtualgl", VGL_EGLINFO="eglinfo")
+        split = self.CHROMIUM.index("--window-position=0,0")
+        # vglrun is handed the browser's full path; the stub logs it as given.
+        self.assertEqual(Path(launch[3]).name, "chromium")
+        self.assertEqual(launch[:3] + launch[4:], ("vglrun", "-d", "egl0", *self.CHROMIUM[1:split], *self.GPU_FLAGS, *self.CHROMIUM[split:]))
+        self.assertIn(("eglinfo", "egl0"), self.commands())
+
+    def test_gpu_drawing_uses_the_configured_device(self):
+        launch = self.browser_launch(CHROME_GPU_RENDER="virtualgl", VGL_EGLINFO="eglinfo", CHROME_GPU_DEVICE="/dev/dri/card1")
+        self.assertEqual(launch[:3], ("vglrun", "-d", "/dev/dri/card1"))
+        self.assertIn(("eglinfo", "/dev/dri/card1"), self.commands())
+
+    def test_no_usable_gpu_draws_in_software(self):
+        # /usr/bin/false stands in for an eglinfo that finds no device.
+        self.assertEqual(self.browser_launch(CHROME_GPU_RENDER="virtualgl", VGL_EGLINFO="false"), self.CHROMIUM)
+
+    def test_disabled_gpu_never_reaches_virtualgl(self):
+        launch = self.browser_launch(CHROME_GPU_RENDER="virtualgl", VGL_EGLINFO="eglinfo", DISABLE_CHROME_GPU="1")
+        self.assertEqual((launch[0], "--disable-gpu" in launch, "--use-angle=gl" in launch), ("chromium", True, False))
+        self.assertNotIn(("eglinfo", "egl0"), self.commands())
 
     def test_unset_switch_runs_the_shared_48_khz_chain_inside_every_encoder(self):
         # The switch defaults on: no ALANA_PROCESSED_AUDIO in the environment at all.

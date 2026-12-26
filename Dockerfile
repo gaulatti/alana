@@ -86,6 +86,20 @@ RUN architecture="$(dpkg --print-architecture)" \
     && chmod +x /usr/local/bin/lk \
     && rm -f "/tmp/${archive}" /tmp/livekit-checksums.txt
 
+# VirtualGL sends Chromium's GL to the GPU through EGL when CHROME_GPU_RENDER=virtualgl (startup.sh:
+# Xvfb has no GPU, so without it the page is composited in software). amd64 only: the production
+# hosts with a GPU. The package is pinned by version and checksum.
+ARG VIRTUALGL_VERSION=3.1.5
+ARG VIRTUALGL_SHA256=df3f7788ce41b182a47c0d298e5cd6d2d63579522cb41825970b7726e825485e
+RUN if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+        curl --http1.1 --retry 5 --retry-all-errors -fsSL \
+            "https://github.com/VirtualGL/virtualgl/releases/download/${VIRTUALGL_VERSION}/virtualgl_${VIRTUALGL_VERSION}_amd64.deb" -o /tmp/virtualgl.deb \
+        && echo "${VIRTUALGL_SHA256}  /tmp/virtualgl.deb" | sha256sum -c - \
+        && apt-get update && apt-get install -y --no-install-recommends /tmp/virtualgl.deb \
+        && rm -rf /tmp/virtualgl.deb /var/lib/apt/lists/* \
+        && test -x /opt/VirtualGL/bin/vglrun && test -x /opt/VirtualGL/bin/eglinfo && command -v vglrun >/dev/null; \
+    fi
+
 # Add runtime scripts
 COPY startup.sh validate-config.sh healthcheck.sh control-server.py condell_auth.py condell_render.py condell_grpc.py condell_wire.py pompeii_client.py alana_metrics.py audio_chain.py metrics-event.py recording.py /usr/local/bin/
 RUN chmod +x /usr/local/bin/startup.sh /usr/local/bin/validate-config.sh /usr/local/bin/healthcheck.sh /usr/local/bin/control-server.py /usr/local/bin/metrics-event.py /usr/local/bin/recording.py /usr/local/bin/audio_chain.py /usr/local/bin/condell_auth.py /usr/local/bin/condell_render.py
