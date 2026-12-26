@@ -334,6 +334,13 @@ class RenderEngine:
                             raise CondellError("generation-conflict", "same generation with a different order")
                         claim.expires = self.clock() + int(order["leaseSeconds"])  # type: ignore[call-overload]
                         return self._status(claim)
+                    if launcher_environment(order, stream_id) == launcher_environment(claim.order, stream_id):
+                        # A higher generation that renders the same page to the same outputs (the controller
+                        # raises it when another role's order changes, such as a destination added downstream):
+                        # the running render is kept, so its output is never interrupted.
+                        claim.order = order
+                        claim.expires = self.clock() + int(order["leaseSeconds"])  # type: ignore[call-overload]
+                        return self._status(claim)
                 self._release(claim)
             slot = self._free_slot()
             if slot is None:  # unreachable: a free slot exists below max_streams

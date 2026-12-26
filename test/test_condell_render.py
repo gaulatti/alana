@@ -357,9 +357,21 @@ class MultiStreamTests(EngineCase):
     def test_a_new_generation_keeps_one_slot_per_stream(self):
         self.engine.apply(CTRL, "program-a", order())
         self.engine.apply(CTRL, "program-b", order())
-        self.engine.apply(CTRL, "program-b", order(generation=2))
+        self.engine.apply(CTRL, "program-b", order(generation=2, videoKbps=4000))
         self.assertTrue(self.handles[1].stopped)
         self.assertEqual(self.handles[2].env["ALANA_SLOT"], "1")
+
+    def test_a_higher_generation_that_changes_nothing_keeps_the_render_running(self):
+        # The controller raises the generation when another role's order changes (a destination added downstream).
+        self.engine.apply(CTRL, "s1", order(1))
+        status = self.engine.apply(CTRL, "s1", order(2, lease=90))
+        self.assertEqual(status["generation"], 2)
+        self.assertEqual(len(self.handles), 1)
+        self.assertFalse(self.handles[0].stopped)
+        # The new generation is the held one: the old is stale, and the same one renews.
+        self.assertEqual(self.reason(self.engine.apply, CTRL, "s1", order(1)).reason, "stale-generation")
+        self.engine.apply(CTRL, "s1", order(2, lease=90))
+        self.assertEqual(len(self.handles), 1)
 
     def test_the_lifecycle_gate_still_refuses_a_new_stream(self):
         self.blocked = True
