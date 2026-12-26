@@ -153,6 +153,25 @@ launch_browser() {
     if [ "${CHROME_ENABLE_PERF_FLAGS:-0}" = 1 ]; then
         flags+=(--disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-frame-rate-limit --disable-gpu-vsync --enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist)
     fi
+    # CHROME_GPU_RENDER=virtualgl draws the page on the GPU. Xvfb has no GPU, so Chromium on it
+    # composites with llvmpipe on one thread, which a full-screen transition at 1080p outruns
+    # (helix, 2026-12-25: that thread at 73% of a core on a static scene). VirtualGL sends
+    # Chromium's GL to the card through EGL and copies each frame back to the X window, which
+    # x11grab captures as before. Measured in this image on helix's RTX 4060 with an animated
+    # 1080p page: 34 fps with the compositor thread at 82% in software, a steady 60 fps at half
+    # the CPU through VirtualGL. Chromium's own ANGLE-on-Vulkan path reached the card too but
+    # presented to Xvfb at 8 to 12 fps. With no usable EGL device the page is drawn in software.
+    local -a launcher=()
+    if [ "${CHROME_GPU_RENDER:-off}" = virtualgl ] && [ "${DISABLE_CHROME_GPU:-0}" != 1 ]; then
+        if "${VGL_EGLINFO:-/opt/VirtualGL/bin/eglinfo}" "${CHROME_GPU_DEVICE:-egl0}" >/dev/null 2>&1; then
+            launcher=(vglrun -d "${CHROME_GPU_DEVICE:-egl0}")
+            flags+=(--use-gl=angle --use-angle=gl --ignore-gpu-blocklist --enable-gpu-rasterization --disable-gpu-sandbox)
+            echo "[browser] drawing on the GPU (${CHROME_GPU_DEVICE:-egl0}) through VirtualGL" >&2
+        else
+            echo "[browser] no usable GPU for drawing (${CHROME_GPU_DEVICE:-egl0}); drawing in software" >&2
+            metric_event fallback browser
+        fi
+    fi
     if [ -n "${CHROME_EXTRA_FLAGS:-}" ]; then
         # shellcheck disable=SC2206
         extra_flags=(${CHROME_EXTRA_FLAGS//--remote-debugging-port=+([0-9])/--remote-debugging-port=${CHROME_DEVTOOLS_PORT}})
@@ -174,7 +193,7 @@ sys.stdout.write("<!doctype html><meta charset=\"utf-8\"><script>location.replac
     # With no window manager Chromium opens at +10,+10 unless placed, which would
     # shift the captured page and lose its right and bottom edges (alana#41).
     # Chromium diagnostics can repeat a renderer URL that contains credentials.
-    env "${chrome_env[@]}" "${browser_binary}" "${flags[@]}" --window-position=0,0 --window-size="${WINDOW_SIZE/x/,}" --user-data-dir="${SLOT_DIR}/chrome-profile" "${target}" >/dev/null 2>&1 &
+    env "${chrome_env[@]}" "${launcher[@]}" "${browser_binary}" "${flags[@]}" --window-position=0,0 --window-size="${WINDOW_SIZE/x/,}" --user-data-dir="${SLOT_DIR}/chrome-profile" "${target}" >/dev/null 2>&1 &
     echo $! >"${BROWSER_PID_FILE}"
 }
 launch_browser
